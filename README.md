@@ -5,7 +5,7 @@ A local stdio MCP and hooks for Claude Code and Codex. Requires a POSIX shell, c
 ## Install and update
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kylepantall/deleg8r/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/orimovo/deleg8r/main/install.sh | sh
 ```
 
 This installs `deleg8r` to `~/.local/bin` and configures the MCP and hooks at user scope for Claude Code and Codex when their CLIs are present. The installer adds the launcher directory to the startup files for your default shell (Zsh, Bash, Fish, or a POSIX shell such as sh, dash, or ksh). Open a new terminal to use `deleg8r` from PATH. The installer downloads a source archive and checks versioned Python commands when `python3` is unavailable or too old. Restart the clients. Review and trust the new Codex hooks in `/hooks` or the desktop hook settings.
