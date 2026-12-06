@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
 
-revision_url=${DELEG8R_REVISION_URL:-https://api.github.com/repos/orimovo/deleg8r/commits/main}
-archive_base=${DELEG8R_ARCHIVE_BASE:-https://codeload.github.com/orimovo/deleg8r/tar.gz}
+repo=orimovo/deleg8r
+revision_url=${DELEG8R_REVISION_URL:-https://api.github.com/repos/$repo/commits/main}
+archive_base=${DELEG8R_ARCHIVE_BASE:-https://codeload.github.com/$repo/tar.gz}
 
 if ! command -v curl >/dev/null 2>&1; then
     echo 'deleg8r: curl is required to download updates.' >&2
