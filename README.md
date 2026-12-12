@@ -25,7 +25,7 @@ Install files and SQLite state are stored in `${XDG_DATA_HOME:-$HOME/.local/shar
 
 Merging a pull request into `main` runs **Tag merged PR**. The workflow publishes an immutable `vMAJOR.MINOR.PATCH` tag and advances `latest` in one atomic push. The first version is `v0.1.0`. Subsequent merges increment the highest stable patch number. Prerelease and unrelated tags are ignored.
 
-The workflow only tags commits reachable from `main`. Closing an unmerged PR or pushing directly to `main` does not trigger it. Reruns reuse an existing version and skip merges superseded by a newer published commit. To bootstrap or recover a missed run, run **Tag merged PR** manually on `main`. The repository must allow GitHub Actions to create version tags and update `latest`. No GitHub Release is required.
+The workflow runs on pushes to `main` and checks GitHub for a merged PR into `main` whose merge SHA matches the pushed commit. Direct pushes skip publishing. Closing an unmerged PR does not trigger the workflow. Reruns reuse an existing version and skip merges superseded by a newer published commit. To bootstrap or recover a missed run, run **Tag merged PR** manually on `main`. The repository must allow GitHub Actions to create version tags and update `latest`. No GitHub Release is required.
 
 ## View delegation activity
 

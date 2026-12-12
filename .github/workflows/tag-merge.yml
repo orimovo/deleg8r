@@ -1,13 +1,13 @@
 name: Tag merged PR
 
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
   workflow_dispatch:
 
 permissions:
   contents: write
+  pull-requests: read
 
 concurrency:
   group: publish-stable-tags
@@ -15,9 +15,7 @@ concurrency:
 
 jobs:
   tag:
-    if: >-
-      (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true) ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    if: github.ref == 'refs/heads/main' && !github.event.deleted
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -28,5 +26,5 @@ jobs:
           fetch-depth: 0
       - name: Publish immutable version and advance latest together
         env:
-          MERGE_SHA: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha }}
-        run: bash .github/scripts/tag-merge.sh "$MERGE_SHA"
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/tag-merge.sh "$GITHUB_SHA" "$GITHUB_EVENT_NAME"
