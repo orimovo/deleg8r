@@ -133,6 +133,40 @@ def measured_tokens(client, usage):
     return values
 
 
+def codex_turn_usage(lines):
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "turn.completed":
+            yield measured_tokens("codex", event.get("usage"))
+
+
+def worker_tokens(client, stream):
+    """Normalize one worker invocation without retaining messages or tool arguments."""
+    if client == "claude":
+        result = json.load(stream)
+        records = [measured_tokens(client, result.get("usage"))] if isinstance(result, dict) else []
+    else:
+        records = codex_turn_usage(stream)
+    totals = {}
+    cached_known = True
+    for record in records:
+        if not {"input_tokens", "output_tokens"} <= record.keys():
+            raise ValueError("Incomplete token counters in worker output")
+        cached_known &= "cached_input_tokens" in record
+        if record.get("cached_input_tokens", 0) > record["input_tokens"]:
+            raise ValueError("Cached tokens exceed input tokens")
+        for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+            totals[key] = totals.get(key, 0) + record.get(key, 0)
+    if not totals:
+        raise ValueError("No worker usage found")
+    if not cached_known:
+        del totals["cached_input_tokens"]
+    return totals
+
+
 def ask(config, client, tier, instruction, data, schema, on_usage=None):
     settings = model_settings(config, client, tier)
     model, effort = settings["model"], settings["effort"]
@@ -191,13 +225,8 @@ def ask(config, client, tier, instruction, data, schema, on_usage=None):
                 data = json.loads(envelope.get("result", ""))
         else:
             if on_usage:
-                for line in stdout.splitlines():
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(event, dict) and event.get("type") == "turn.completed":
-                        on_usage(model, measured_tokens(client, event.get("usage")))
+                for usage in codex_turn_usage(stdout.splitlines()):
+                    on_usage(model, usage)
             data = json.loads(result_path.read_text(encoding="utf-8"))
     validate(data, schema, "model response")
     return data

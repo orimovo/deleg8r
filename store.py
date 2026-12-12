@@ -119,6 +119,15 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     success INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tool_calls_task ON tool_calls(task_id);
+CREATE TABLE IF NOT EXISTS tool_metrics (
+    call_id INTEGER PRIMARY KEY,
+    thread TEXT NOT NULL,
+    client TEXT NOT NULL,
+    created REAL NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    response_bytes INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tool_metrics_owner ON tool_metrics(thread,client,created);
 CREATE TABLE IF NOT EXISTS unlinked_calls (
     thread TEXT NOT NULL,
     client TEXT NOT NULL,
@@ -353,8 +362,8 @@ class Store:
         phases = {}
         totals = {}
 
-        def add(group, usage):
-            for target in (group, totals):
+        def add(group, usage, *extra):
+            for target in (group, totals, *extra):
                 target["records"] = target.get("records", 0) + 1
                 if not {"input_tokens", "output_tokens"} <= usage.keys():
                     target["incomplete"] = target.get("incomplete", 0) + 1
@@ -363,19 +372,23 @@ class Store:
                         target[key] = target.get(key, 0) + usage[key]
                 target["known_tokens"] = target.get("input_tokens", 0) + target.get("output_tokens", 0)
 
+        coordination = {}
         for row in self.db.execute(
             "SELECT phase,usage FROM model_usage WHERE thread=? AND client=?" + clause, params
         ):
             usage = json.loads(row["usage"])
-            add(phases.setdefault(row["phase"], {}), usage)
+            add(phases.setdefault(row["phase"], {}), usage, coordination)
         workers = {}
         worker_tools = 0
+        by_agent = {}
+        complete_steps = 0
         for row in self.db.execute(
-            """SELECT usage FROM worker_usage JOIN tasks ON tasks.id=task_id
+            """SELECT agent_name,usage FROM worker_usage JOIN tasks ON tasks.id=task_id
                WHERE thread=? AND client=?""" + clause, params
         ):
             usage = json.loads(row["usage"])
-            add(workers, usage)
+            add(workers, usage, by_agent.setdefault(row["agent_name"] or "(unreported)", {}))
+            complete_steps += {"input_tokens", "output_tokens"} <= usage.keys()
             worker_tools += sum(tool["calls"] for tool in usage.get("tools", []))
         steps = self.db.execute(
             """SELECT count(*) FROM (SELECT DISTINCT task_id,activity.revision,step_id FROM activity
@@ -408,6 +421,9 @@ class Store:
         if skipped:
             saved = round(sum(samples) * sum(skipped.values()) / len(samples)) if samples else None
         return {"phases": phases, "workers": workers, "totals": totals,
+                "coordination": coordination, "by_agent": by_agent,
+                "step_tokens": {"reported": steps, "complete": complete_steps,
+                                "missing_or_partial": max(0, steps - complete_steps)},
                 "steps_without_usage": max(0, steps - workers.get("records", 0)),
                 "worker_tool_calls": worker_tools, "mcp_calls": calls,
                 "skipped_triage": skipped, "triage_samples": len(samples),
@@ -467,7 +483,7 @@ class Store:
                 (task_id, thread, client, turn),
             )
 
-    def record_tool_call(self, name, task_id, success, thread, client, step_id=None):
+    def record_tool_call(self, name, task_id, success, thread, client, step_id=None, *, metrics=None):
         with self.db:
             call = self.db.execute(
                 """INSERT INTO tool_calls (name,task_id,step_id,success)
@@ -475,6 +491,9 @@ class Store:
                 (name, task_id, thread, client, step_id, success),
             )
 
+            if thread and metrics is not None:
+                self.db.execute("INSERT INTO tool_metrics VALUES (?,?,?,?,?,?)",
+                                (call.lastrowid, thread, client, time.time(), *metrics))
             if thread and (not task_id or not self.db.execute(
                 "SELECT task_id FROM tool_calls WHERE id=?", (call.lastrowid,)
             ).fetchone()[0]):
@@ -525,7 +544,8 @@ class Store:
             return {"task_id": task_id, "client": task["client"], "tier": task["tier"],
                     "revision": task["revision"], "plan": task["plan"], "reports": task["reports"],
                     "tests": task["tests"], "reviews": reviews, "model_calls": usage, "tool_calls": calls,
-                    "worker_usage": workers}
+                    "worker_usage": workers,
+                    "usage_summary": self.usage_summary(task["thread"], task["client"], task_id)}
 
     def task_for_prompt(self, event_id):
         row = self.db.execute("SELECT task_id FROM prompt_activity WHERE event_id=?", (event_id,)).fetchone()

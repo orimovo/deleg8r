@@ -228,6 +228,7 @@ class DelegationFlow(unittest.TestCase):
         self.assertEqual(usage["totals"], {"input_tokens": 220, "output_tokens": 47,
                                          "cached_input_tokens": 24, "known_tokens": 267, "records": 5})
         self.assertEqual(usage["steps_without_usage"], 1)
+        self.assertEqual(usage["step_tokens"], {"reported": 2, "complete": 1, "missing_or_partial": 1})
         self.assertEqual(usage["worker_tool_calls"], 2)
         self.assertEqual(usage["mcp_calls"]["plan"], 1)
         self.assertEqual(usage["estimated_tokens_saved"], 0)
