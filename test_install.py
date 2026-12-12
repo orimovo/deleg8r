@@ -303,6 +303,72 @@ class InstallTest(unittest.TestCase):
             self.expect_terminal(master, b"agent=Dev Agent")
             self.assertEqual(process.wait(timeout=5), 0)
 
+    def test_measure_worker_tokens(self):
+        self.install("--no-setup")
+        def measure(client, content, check=True):
+            return self.run_command(self.launcher, "measure", "--client", client, input=content, check=check)
+
+        event = json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 5}})
+        stream = '\n'.join([event, '{"type":"item.completed","text":"SECRET"}', event])
+        self.assertEqual(json.loads(measure("codex", stream).stdout),
+                         {"input_tokens": 20, "cached_input_tokens": 4, "output_tokens": 10})
+        envelope = json.dumps({"result": "SECRET", "usage": {
+            "input_tokens": 5, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 2,
+            "output_tokens": 0}})
+        self.assertEqual(json.loads(measure("claude", envelope).stdout),
+                         {"input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 0})
+        for bad in ("{}", event + '\n{"type":"turn.completed"}', event.replace('"input_tokens": 10', '"input_tokens": 1')):
+            self.assertNotEqual(measure("codex", bad, False).returncode, 0)
+
+    def test_transcript_privacy_and_measurements(self):
+        self.install("--no-setup")
+        store = Store(self.state / "state.sqlite3")
+        self.addCleanup(store.db.close)
+        def trace(*flags):
+            out = self.run_command(self.launcher, "transcript", "--chat", "SECRET-chat", *flags).stdout
+            self.assertNotIn("SECRET", out)
+            return json.loads(out)
+
+        self.assertEqual(trace()["events"], [])
+        self.assertNotEqual(self.run_command(self.launcher, "transcript", "--chat", "x",
+                                             "--limit", "0", check=False).returncode, 0)
+        store.set_prompt_gate("SECRET-chat", "SECRET-turn", True, client="codex", route="focused")
+        task = store.create_task("SECRET-chat", "codex", "focused",
+                                 {"goal": "SECRET-goal", "steps": [{"id": "secret", "needs": []}]}, "SECRET-turn")
+        key = task["id"]
+        store.record_model_usage("codex", "plan", "SECRET-model", "SECRET-chat", "SECRET-turn", key, 12,
+                                 {"input_tokens": 30, "output_tokens": 8, "cached_input_tokens": 7})
+        for status, count in (("running", 3), ("done", 10)):
+            store.report("SECRET-chat", "codex", key, 1, "secret", status, "SECRET-evidence",
+                         agent_name="SECRET-agent", usage={"input_tokens": count, "output_tokens": 2})
+        store.remember("SECRET-chat", "SECRET-key", "fact", "SECRET-body é")
+        result = dispatch(store, {}, "codex", "tools/call", {"name": "recall",
+                          "arguments": {"thread": "SECRET-chat", "query": "SECRET"}})
+        size = len(result["content"][0]["text"].encode("utf8"))
+        for thread, client in (("other", "codex"), ("SECRET-chat", "claude")):
+            store.record_model_usage(client, "triage", "other", thread, None, None, 1, {"input_tokens": 999})
+        data = trace()
+        self.assertEqual([item["event"] for item in data["events"]],
+                         ["focused", "focused", "plan", "running", "done", "recall"])
+        times = [item["time_ms"] for item in data["events"]]
+        self.assertEqual(times, sorted(times))
+        self.assertTrue(trace("--limit", "1")["truncated"])
+        brief = trace("--for-llm")
+        self.assertNotIn("events", brief)
+        self.assertIn("instructions", brief)
+        self.assertIsNone(brief["billing_cost"])
+        self.assertEqual(brief["tool_metrics"]["recall"]["response_bytes"], size)
+        self.assertEqual(brief["totals"]["known_tokens"], 50)
+        self.assertEqual(brief["step_tokens"]["complete"], 1)
+        self.assertNotIn(key, json.dumps(data))
+        usage = json.loads(self.run_command(self.launcher, "usage", "--chat", "SECRET-chat", "--task", key).stdout)
+        self.assertEqual(usage["by_agent"]["SECRET-agent"]["known_tokens"], 12)
+        self.assertEqual(usage["coordination"]["known_tokens"], 38)
+        self.assertEqual(usage, store.export_task(key)["usage_summary"])
+        self.assertNotEqual(self.run_command(self.launcher, "usage", "--chat", "other", "--task", key,
+                                             check=False).returncode, 0)
+
     @unittest.skipUnless(curses, "needs curses")
     def test_efficiency_dashboard_export_and_task_graph(self):
         self.install("--no-setup")

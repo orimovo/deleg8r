@@ -132,6 +132,32 @@ Call the MCP `setup` tool with `{"thread":"<memory key>"}` to inspect the active
 
 `deleg8r update` checks stored client profile versions without re-registering clients. Restart active clients after updating. Each project gets its version check on the next visit, so inactive checkouts remain untouched. Current files are reused. Older files gain missing defaults and refreshed detection while retaining client overrides. Existing SQLite project preferences stay private and take precedence until you explicitly apply or reset that project. Deleg8r leaves malformed, oversized, symlinked or newer configuration files untouched and reports a warning through `setup`.
 
+## Debug delegation costs
+
+Use the memory key from the hook context. The CLI defaults to Codex. Add `--client claude` for Claude Code.
+
+```sh
+export DELEG8R_CHAT='<memory key>'
+deleg8r usage
+deleg8r transcript --limit 50
+deleg8r transcript --for-llm > optimisation.json
+```
+
+`usage` shows measured model phases, coordination totals, worker totals by reported name and step coverage. Add `--task TASK_ID` for one task across revisions. `step_tokens.complete` counts steps with both input and output. A tool-only report is partial. Counts exclude native host chat and any worker usage the host cannot supply.
+
+`transcript` reconstructs a local event timeline from recorded metadata. The event limit applies to the newest events, with the summary covering the whole chat. Task numbers are local to the displayed window. MCP measurements start when the new server runs. Each call records elapsed milliseconds and the UTF-8 size of the result text alongside existing call metadata. Model time can be part of tool time. Response size helps locate oversized results but cannot establish token cost.
+
+`--for-llm` produces a self-contained optimisation prompt with aggregate counters. Inspect the JSON before sharing it with a coding model that has access to the repository. It omits timestamps, IDs, agent names and individual events. Neither transcript mode exports prompts, tool arguments, evidence, responses or memory text. Generating either report runs locally without a model call. Billing cost is unknown without provider pricing. Use the same prompts and worker coverage before and after changes to compare results.
+
+For a CLI worker, extract counters from one invocation and pass the JSON as `usage` in the step report. The command reads stdin and prints only counters. It does not update a task. For multiple invocations on the same step, report cumulative counts.
+
+```sh
+deleg8r measure --client codex < codex-exec.jsonl
+deleg8r measure --client claude < claude-result.json
+```
+
+Use Codex `exec --json` output or a Claude `--output-format json` result. Keep raw output private. Missing input or output counters cause an error. Cached tokens are included in normalized input.
+
 ## Usage and limits
 
 Call the read-only MCP tool `usage` with `{"thread":"<memory key>"}` from the prompt hook. Add `"task_id":"<id>"` to narrow the totals to one task across its revisions. The thread view also includes direct prompts, failed planning attempts and calls without task IDs recorded since this upgrade.

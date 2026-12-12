@@ -22,8 +22,8 @@ from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
-from delegate import TRIAGE, hook_configuration
-from models import ROUTE, ask, model_settings
+from delegate import TOOLS, TRIAGE, hook_configuration
+from models import ROUTE, ask, model_settings, worker_tokens
 from store import Store
 
 try:
@@ -1238,6 +1238,71 @@ def monitor(path, tail, once, plain=False, task_id=None, classic=False):
             pass
 
 
+def transcript(store, thread, client, for_llm=False, limit=100):
+    """Share only fixed vocabulary, anonymous task links and numeric counters."""
+    scope = (thread, client)
+    phases = {"triage", "plan", "revise", "review"}
+    usage = store.usage_summary(*scope)
+    report = {key: usage[key] for key in ("totals", "workers", "coordination", "step_tokens")}
+    report["phases"] = {key: value for key, value in usage["phases"].items() if key in phases}
+    report["mcp_calls"] = {key: value for key, value in usage["mcp_calls"].items() if key in TOOLS}
+    report["billing_cost"] = None
+    report["scope"] = ("Whole chat for one client. Host chat and unreported workers excluded. "
+                       "Cached input is part of input. MCP timings include nested model calls. "
+                       "Response bytes measure UTF-8 text, not tokens. Older calls may lack timings.")
+    report["tool_metrics"] = {
+        row["name"]: {key: row[key] for key in ("samples", "errors", "duration_ms", "response_bytes")}
+        for row in store.db.execute(
+            """SELECT name, count(*) samples, sum(1-success) errors, sum(duration_ms) duration_ms,
+                      sum(response_bytes) response_bytes FROM tool_metrics m JOIN tool_calls c ON c.id=m.call_id
+               WHERE m.thread=? AND m.client=? GROUP BY name""", scope)
+        if row["name"] in TOOLS
+    }
+    if for_llm:
+        report["instructions"] = (
+            "Review Deleg8r's delegate.py, models.py and store.py. Rank phases by known tokens and tools by "
+            "response volume and errors. Identify redundant model calls and oversized context. Propose a minimal "
+            "patch and paired before/after tests with the same workload. Preserve dispatch, verification, privacy "
+            "and budgets. Flag missing measurements. Do not claim money saved from token or byte counts.")
+        return report
+
+    # Restrict ownership before limiting. Never select task content or worker names.
+    rows = store.db.execute(
+        """SELECT a.created, a.kind, a.detail, coalesce(a.task_id,p.task_id) task, a.revision,
+                  NULL duration_ms, NULL response_bytes, NULL usage, NULL success
+           FROM activity a LEFT JOIN prompt_activity p ON p.event_id=a.id
+           WHERE a.client=? AND ((p.thread=? AND p.client=?) OR
+                 a.task_id IN (SELECT id FROM tasks WHERE thread=? AND client=?))
+           UNION ALL
+           SELECT created,'model',phase,task_id,NULL,duration_ms,NULL,usage,NULL FROM model_usage
+           WHERE thread=? AND client=?
+           UNION ALL
+           SELECT m.created,'mcp',c.name,c.task_id,NULL,duration_ms,response_bytes,NULL,success
+           FROM tool_metrics m JOIN tool_calls c ON c.id=m.call_id WHERE m.thread=? AND m.client=?
+           ORDER BY created DESC LIMIT ?""", (client, *scope, *scope, *scope, *scope, limit + 1)
+    ).fetchall()
+    labels = {"route": {"direct", "focused", "complex", "budget", "unavailable"},
+              "step": {"running", "done", "blocked"}, "plan": {"focused", "complex"},
+              "revise": {"focused", "complex"}, "model": phases, "mcp": TOOLS}
+    tasks = {}
+    events = []
+    for row in reversed(rows[:limit]):
+        if row["detail"] not in labels.get(row["kind"], ()):
+            continue
+        event = {"time_ms": round(row["created"] * 1000), "kind": row["kind"], "event": row["detail"]}
+        if row["task"]:
+            event["task"] = tasks.setdefault(row["task"], len(tasks) + 1)
+        for key in ("revision", "duration_ms", "response_bytes", "success"):
+            if row[key] is not None:
+                event[key] = row[key]
+        if row["usage"]:
+            counts = json.loads(row["usage"])
+            event.update({k: counts[k] for k in ("input_tokens", "output_tokens", "cached_input_tokens")
+                          if type(counts.get(k)) is int})
+        events.append(event)
+    return {**report, "truncated": len(rows) > limit, "events": events}
+
+
 def main():
     if sys.version_info < (3, 9):
         raise ValueError("Python 3.9 or newer is required")
@@ -1252,6 +1317,17 @@ def main():
     install.add_argument("--update", action="store_true")
     commands.add_parser("update", help="Install the latest version from GitHub")
     commands.add_parser("version", help="Show the installed source revision")
+    measure = commands.add_parser("measure", help="Read worker CLI output from stdin and print report-ready token counters")
+    measure.add_argument("--client", required=True, choices=("codex", "claude"))
+    usage = commands.add_parser("usage", help="Show measured token counts and coverage as JSON")
+    trace = commands.add_parser("transcript", help="Inspect local metadata or generate an LLM optimization brief")
+    trace.add_argument("--for-llm", action="store_true", help="Emit a compact prompt and aggregate counters only")
+    trace.add_argument("--limit", type=int, default=100, help="Recent events to include (1-1000)")
+    for command in (usage, trace):
+        command.add_argument("--chat", default=os.environ.get("DELEG8R_CHAT"))
+        command.add_argument("--client", choices=("codex", "claude"), default="codex")
+        command.add_argument("--db", type=Path, help="Use a project-specific delegation database")
+    usage.add_argument("--task", help="Limit measurement to one task in this chat")
     statistics = commands.add_parser("stats", help="Show terminal charts of delegation activity")
     watch = commands.add_parser("monitor", help="Watch delegation events and agent handoffs")
     for view in (statistics, watch):
@@ -1315,6 +1391,27 @@ def main():
         env = dict(os.environ, DELEG8R_INSTALL_DIR=str(root), DELEG8R_BIN_DIR=str(bin_dir),
                    DELEG8R_PYTHON=sys.executable)
         os.execve("/bin/sh", ["sh", str(release / "install.sh"), "--update", "--no-setup"], env)
+    elif args.action == "measure":
+        print(json.dumps(worker_tokens(args.client, sys.stdin)))
+    elif args.action in ("usage", "transcript"):
+        if not args.chat:
+            parser.error(f"{args.action} requires --chat CHAT_KEY or DELEG8R_CHAT")
+        database = args.db.expanduser() if args.db else root / "state.sqlite3"
+        if not database.is_file():
+            parser.error("No delegation database at that path")
+        store = Store(database)
+        with contextlib.closing(store.db), store.db:
+            store.db.execute("BEGIN")
+            if args.action == "transcript":
+                if not 1 <= args.limit <= 1000:
+                    parser.error("--limit must be between 1 and 1000")
+                data = transcript(store, args.chat, args.client, args.for_llm, args.limit)
+            else:
+                if args.task:
+                    store.get_task(args.chat, args.client, args.task)
+                data = store.usage_summary(args.chat, args.client, args.task)
+            print(json.dumps(data, separators=(",", ":")) if getattr(args, "for_llm", False)
+                  else json.dumps(data, indent=2))
     elif args.action == "version":
         print((release / "revision").read_text(encoding="utf-8").strip())
     elif args.action in ("stats", "monitor"):
