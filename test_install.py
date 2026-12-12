@@ -122,6 +122,22 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(store.recall("thread", "private", 1)[0]["text"], "private")
             self.assertFalse((project / ".deleg8r").exists())
 
+    def test_latest_tag_install_and_update(self):
+        def point_at(sha, kind="commit", ref="refs/tags/latest"):
+            self.revision_file.write_text(json.dumps({"ref": ref, "object": {"type": kind, "sha": sha}}))
+
+        point_at(self.original)
+        self.install("--no-setup")
+        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), self.original)
+        updated = self.publish("Tagged update")
+        point_at(updated)
+        self.run_command(self.launcher, "update")
+        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), updated)
+        for bad in (("invalid",), (self.original, "tag"), (self.original, "commit", "refs/heads/latest")):
+            point_at(*bad)
+            self.assertNotEqual(self.run_command(self.launcher, "update", check=False).returncode, 0)
+            self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), updated)
+
     def test_install_configures_path_in_fresh_shells(self):
         home = Path(self.env["HOME"])
         self.launcher = home / "bin with 'quotes' and [brackets]" / "deleg8r"
