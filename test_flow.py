@@ -408,12 +408,38 @@ class RoutingTests(unittest.TestCase):
 
     def test_path_validation_and_role_assignment(self):
         step = {"id": "edit", "brief": "Change", "mode": "write", "paths": [], "needs": []}
-        for paths in ([], ["."], ["/abs"], ["../file"], ["a//b"], ["src/*"]):
+        for paths in ([], ["."], ["/abs"], ["../file"], ["a//b"], ["src/*"],
+                      ["./src"], ["src/./a"], ["src/"], ["src/a:12"], [r"src\a"]):
             with self.subTest(paths=paths), self.assertRaises(ValueError):
                 apply_plan_rules({"steps": [dict(step, paths=paths)]}, "focused")
         mixed = dict(step, paths=["tests/a.py", "src/a.py"])
         plan = apply_plan_rules({"steps": [mixed]}, "focused")
         self.assertEqual(plan["steps"][0]["role"], "implementer")
+
+    def test_planner_path_retry(self):
+        self.config["codex"]["focused"] = {"seconds": 60}
+        args = dict(thread=self.thread, request="Update tests", tier="focused",
+                    hypothesis="Missing coverage", findings=[dict(source="tests", observation="Gap")])
+
+        def response(path):
+            return dict(goal="Cover", retired_checks=[],
+                        steps=[dict(id="edit", brief="Cover", mode="write", paths=[path],
+                                    needs=[], done_when="Covered")],
+                        test_matrix=[dict(id="run", scenario="Test", expected="Pass", required="yes", finding="")])
+
+        with patch("delegate.ask", side_effect=[response("tests/*"), response("tests/a.py")]) as ask:
+            result = call_tool(self.store, self.config, "codex", "plan", args)
+            self.assertIn("failed path validation", ask.call_args.args[3])
+            self.assertLessEqual(ask.call_args.args[0]["codex"]["focused"]["seconds"], 60)
+            self.assertEqual(result["plan"]["steps"][0]["paths"], ["tests/a.py"])
+        revision = dict(args, task_id=result["task_id"], revision=1)
+        for limit, calls in [(4, 2), (5, 1)]:
+            self.config["codex"]["limits"]["model_calls"] = limit
+            with patch("delegate.ask", return_value=response("./tests")) as ask:
+                with self.assertRaisesRegex(ValueError, "Step edit has invalid path './tests'"):
+                    call_tool(self.store, self.config, "codex", "revise", revision)
+                self.assertEqual(ask.call_count, calls)
+            self.assertEqual(self.store.get_task(self.thread, "codex", result["task_id"])["revision"], 1)
 
     def test_cache_expiry_and_disabled_planner(self):
         with patch("delegate.ask", side_effect=self.classify) as ask:
