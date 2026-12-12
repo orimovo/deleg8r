@@ -139,6 +139,25 @@ CREATE TABLE IF NOT EXISTS prompt_gates (
 """
 
 
+def check_worker_capacity(reports, parallel):
+    if sum(report["status"] == "running" for report in reports.values()) >= parallel:
+        raise ValueError("Worker limit reached. Wait for a running step.")
+
+
+def merge_worker_usage(old, usage):
+    usage = {**old, **usage}
+    if any(usage[key] < old[key] for key in old if key != "tools"):
+        raise ValueError("Cumulative token counts cannot decrease")
+    if "input_tokens" in usage and usage.get("cached_input_tokens", 0) > usage["input_tokens"]:
+        raise ValueError("Cached tokens cannot exceed input tokens")
+    tools = {item["name"]: item["calls"] for item in usage.get("tools", [])}
+    if len(tools) != len(usage.get("tools", [])) or any(
+        tools.get(item["name"], -1) < item["calls"] for item in old.get("tools", [])
+    ):
+        raise ValueError("Supply unique cumulative tool counts without decreases")
+    return usage
+
+
 class Store:
     def __init__(self, path):
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -573,22 +592,10 @@ class Store:
             agent_name = agent_name or previous.get("agent_name")
             if agent_name:
                 update["agent_name"] = agent_name
-            if status == "running" and previous.get("status") != "running" and sum(
-                report["status"] == "running" for report in reports.values()
-            ) >= parallel:
-                raise ValueError("Worker limit reached. Wait for a running step.")
+            if status == "running" and previous.get("status") != "running":
+                check_worker_capacity(reports, parallel)
             if usage is not None:
-                old = previous.get("usage", {})
-                usage = {**old, **usage}
-                if any(usage[key] < old[key] for key in old if key != "tools"):
-                    raise ValueError("Cumulative token counts cannot decrease")
-                if "input_tokens" in usage and usage.get("cached_input_tokens", 0) > usage["input_tokens"]:
-                    raise ValueError("Cached tokens cannot exceed input tokens")
-                tools = {item["name"]: item["calls"] for item in usage.get("tools", [])}
-                if len(tools) != len(usage.get("tools", [])) or any(
-                    tools.get(item["name"], -1) < item["calls"] for item in old.get("tools", [])
-                ):
-                    raise ValueError("Supply unique cumulative tool counts without decreases")
+                usage = merge_worker_usage(previous.get("usage", {}), usage)
             else:
                 usage = previous.get("usage")
             if usage is not None:

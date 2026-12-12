@@ -146,6 +146,30 @@ def effective_settings(config, client, base, project):
     return {**config, client: settings}, agents
 
 
+def project_markers(root):
+    markers = ("AGENTS.md", "CLAUDE.md", "pyproject.toml", "package.json", "Cargo.toml",
+               "go.mod", "pubspec.yaml", "Makefile", "tests", "test", "pytest.ini",
+               "requirements.txt", "build.gradle", "pom.xml", "global.json")
+    return [name for name in markers if (Path(root) / name).exists()]
+
+
+def validate_profile(settings, scope, options, base):
+    if scope == "project" and (base is None or "models" in options):
+        raise ValueError("Configure the client first. Only client scope accepts models.")
+    for tier, model in options.get("models", {}).items():
+        if tier not in settings or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", model):
+            raise ValueError("Invalid model identifier or missing tier configuration")
+    for agent in options.get("agents", {}).values():
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", agent):
+            raise ValueError("Use a native agent identifier")
+
+
+def next_scope(root, base, project):
+    if base is None:
+        return "client"
+    return "project" if root and project is None else None
+
+
 def setup(store, config, client, args):
     root, base, project = store.profiles(client, args["thread"])
     action, scope = args.get("action", "inspect"), args.get("scope")
@@ -156,26 +180,45 @@ def setup(store, config, client, args):
         if not scope or (scope == "project" and not root):
             raise ValueError("Select client or a project with a working directory from the prompt hook")
         if action == "apply":
-            if scope == "project" and (base is None or "models" in options):
-                raise ValueError("Configure the client first. Only client scope accepts models.")
-            for tier, model in options.get("models", {}).items():
-                if tier not in config[client] or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", model):
-                    raise ValueError("Invalid model identifier or missing tier configuration")
-            for agent in options.get("agents", {}).values():
-                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", agent):
-                    raise ValueError("Use a native agent identifier")
+            validate_profile(config.get(client, {}), scope, options, base)
             if scope == "project":
-                markers = ("AGENTS.md", "CLAUDE.md", "pyproject.toml", "package.json", "Cargo.toml",
-                           "go.mod", "pubspec.yaml", "Makefile", "tests", "test", "pytest.ini",
-                           "requirements.txt", "build.gradle", "pom.xml", "global.json")
-                options["markers"] = [name for name in markers if (Path(root) / name).exists()]
+                options["markers"] = project_markers(root)
         store.save_profile(client, root if scope == "project" else "", options if action == "apply" else None)
         root, base, project = store.profiles(client, args["thread"])
     effective, agents = effective_settings(config, client, base, project)
     return {"client": client, "project_root": root or None, "client_profile": base,
             "project_profile": project, "agents": agents, "limits": client_limits(effective, client),
             "models": {tier: effective[client][tier]["model"] for tier in TIERS if tier in effective[client]},
-            "next_scope": "client" if base is None else "project" if root and project is None else None}
+            "next_scope": next_scope(root, base, project)}
+
+
+def worker_role(step):
+    # Role is advice for the native dispatcher. Never promote a read step to a writer.
+    if step["mode"] == "read":
+        return "reviewer" if re.search(r"\b(review|audit|verify)\b", step["brief"], re.I) else "explorer"
+    return "test-writer" if all(
+        re.search(r"(?:^|/)(?:tests?(?:/|$)|test_|[^/]+[._-](?:spec|test)\.)", name)
+        for name in step["paths"]
+    ) else "implementer"
+
+
+def step_paths(step):
+    paths = [] if step["paths"] else [PurePosixPath(".")]
+    for name in step["paths"]:
+        path = PurePosixPath(name)
+        if name == "." and step["mode"] == "read":
+            paths.append(path)
+            continue
+        if name == "." or str(path) != name or path.is_absolute() or ".." in path.parts or any(
+            character in name for character in "*?[]:\\\x00"
+        ):
+            raise ValueError("Step paths must be literal, normalized, repository-relative paths")
+        paths.append(path)
+    return paths
+
+
+def paths_overlap(paths, owned):
+    return any(a == b or a in b.parents or b in a.parents for a in paths for b in owned)
 
 
 def apply_plan_rules(plan, tier):
@@ -191,28 +234,12 @@ def apply_plan_rules(plan, tier):
             raise ValueError("Dependencies must be unique and refer to earlier steps")
         if step["mode"] == "write" and not step["paths"]:
             raise ValueError("Write steps need an explicit path scope")
-        # Role is advice for the native dispatcher. Never promote a read step to a writer.
-        if step["mode"] == "read":
-            step["role"] = "reviewer" if re.search(r"\b(review|audit|verify)\b", step["brief"], re.I) else "explorer"
-        else:
-            step["role"] = "test-writer" if all(
-                re.search(r"(?:^|/)(?:tests?(?:/|$)|test_|[^/]+[._-](?:spec|test)\.)", name)
-                for name in step["paths"]
-            ) else "implementer"
-        paths = [] if step["paths"] else [PurePosixPath(".")]
-        for name in step["paths"]:
-            path = PurePosixPath(name)
-            if name == "." and step["mode"] == "read":
-                paths.append(path)
-                continue
-            if name == "." or str(path) != name or path.is_absolute() or ".." in path.parts or any(
-                character in name for character in "*?[]:\\\x00"
-            ):
-                raise ValueError("Step paths must be literal, normalized, repository-relative paths")
-            paths.append(path)
+        paths = step_paths(step)
+        step["role"] = worker_role(step)
         for previous_id, (mode, owned) in earlier.items():
-            overlap = any(a == b or a in b.parents or b in a.parents for a in paths for b in owned)
-            if overlap and "write" in (step["mode"], mode) and previous_id not in dependencies:
+            if "write" not in (step["mode"], mode) or previous_id in dependencies:
+                continue
+            if paths_overlap(paths, owned):
                 dependencies.append(previous_id)
         earlier[step_id] = (step["mode"], paths)
     return plan
@@ -304,27 +331,74 @@ def track_model(store, config, client, tier, instruction, data, schema, *, phase
     return result, row
 
 
+def memory_tool(store, client, name, args):
+    thread = args["thread"]
+    task_id, step = args.get("task_id"), args.get("step_id")
+    if step and not task_id:
+        raise ValueError("A memory step needs a task ID")
+    if task_id:
+        task = store.get_task(thread, client, task_id)
+        if step and not any(item["id"] == step for item in task["plan"]["steps"]):
+            raise ValueError("Unknown step in this revision")
+    if name == "remember":
+        return store.remember(thread, args["key"], args["kind"], args["text"])
+    return {"notes": store.recall(thread, args["query"], args.get("limit", 3))}
+
+
+def pending_checks(matrix, tests, snapshot):
+    pending = {}
+    for row in matrix:
+        if row["required"] != "yes":
+            continue
+        check_id = row["id"]
+        result = tests.get(check_id)
+        if result is None:
+            pending[check_id] = "missing"
+        elif result["snapshot"] != snapshot:
+            pending[check_id] = "stale"
+        elif result["outcome"] != "passed":
+            pending[check_id] = result["outcome"]
+    return pending
+
+
+def review_task(store, config, client, args):
+    thread = args["thread"]
+    previous = store.record_integration(thread, client, args["task_id"], args["revision"], args.get("tests", []))
+
+    def persist(result):
+        return store.save_review(previous, args["snapshot"], args["integration_evidence"], result)
+
+    matrix = previous["plan"].get("test_matrix")
+    if not matrix:
+        return persist({"verdict": "needs_work", "finding": "Revise this task to create its test matrix."})
+    pending = pending_checks(matrix, previous["tests"], args["snapshot"])
+    unfinished = [
+        step["id"] for step in previous["plan"]["steps"]
+        if previous["reports"].get(step["id"], {}).get("status") != "done"
+    ]
+    if pending or unfinished:
+        return persist({"verdict": "needs_work", "pending_checks": pending, "unfinished_steps": unfinished})
+    if previous["tier"] == "focused":
+        return persist({"verdict": "complete", "snapshot": args["snapshot"]})
+    verdict, _ = track_model(store, config, client, previous["tier"], REVIEW, {
+        "work": planner_context(previous), "snapshot": args["snapshot"],
+        "integration_evidence": args["integration_evidence"],
+    }, REVIEW_SCHEMA, phase="review", thread=thread, task_id=args["task_id"])
+    return persist(verdict)
+
+
 def call_tool(store, config, client, name, args):
     if name not in TOOLS:
         raise ValueError("Unknown tool")
     validate(args, TOOLS[name][1])
     thread = args["thread"]
     if name in {"remember", "recall"}:
-        task_id, step = args.get("task_id"), args.get("step_id")
-        if step and not task_id:
-            raise ValueError("A memory step needs a task ID")
-        if task_id:
-            task = store.get_task(thread, client, task_id)
-            if step and not any(item["id"] == step for item in task["plan"]["steps"]):
-                raise ValueError("Unknown step in this revision")
-        if name == "remember":
-            return store.remember(thread, args["key"], args["kind"], args["text"])
-        return {"notes": store.recall(thread, args["query"], args.get("limit", 3))}
+        return memory_tool(store, client, name, args)
     if name == "setup":
         return setup(store, config, client, args)
     _, base, project = store.profiles(client, thread)
     config, agents = effective_settings(config, client, base, project)
-    limits = client_limits(config, client)
+    limits = config[client]["limits"]
     parallel = limits.get("parallel", 4)
     if name == "report":
         task = status(store.report(client=client, parallel=parallel, **args), parallel)
@@ -339,41 +413,11 @@ def call_tool(store, config, client, name, args):
     if previous and args["revision"] != previous["revision"]:
         raise ValueError("Stale revision. Fetch status before continuing.")
     if name == "review":
-        previous = store.record_integration(thread, client, args["task_id"], args["revision"], args.get("tests", []))
-        def persist(result):
-            return store.save_review(previous, args["snapshot"], args["integration_evidence"], result)
+        return review_task(store, config, client, args)
+    return plan_task(store, config, client, args, previous, project, agents)
 
-        matrix = previous["plan"].get("test_matrix")
-        if not matrix:
-            return persist({"verdict": "needs_work", "finding": "Revise this task to create its test matrix."})
-        pending = {}
-        for row in matrix:
-            check_id = row["id"]
-            result = previous["tests"].get(check_id)
-            if row["required"] == "yes":
-                if result is None:
-                    pending[check_id] = "missing"
-                elif result["snapshot"] != args["snapshot"]:
-                    pending[check_id] = "stale"
-                elif result["outcome"] != "passed":
-                    pending[check_id] = result["outcome"]
-        unfinished = [
-            step["id"] for step in previous["plan"]["steps"]
-            if previous["reports"].get(step["id"], {}).get("status") != "done"
-        ]
-        if pending or unfinished:
-            return persist({"verdict": "needs_work", "pending_checks": pending, "unfinished_steps": unfinished})
-        if previous["tier"] == "focused":
-            return persist({"verdict": "complete", "snapshot": args["snapshot"]})
-        verdict, _ = track_model(store, config, client, previous["tier"], REVIEW, {
-            "work": planner_context(previous), "snapshot": args["snapshot"],
-            "integration_evidence": args["integration_evidence"],
-        }, REVIEW_SCHEMA, phase="review", thread=thread, task_id=args["task_id"])
-        return persist(verdict)
 
-    tier = args.get("tier", previous["tier"] if previous else "focused")
-    query = args.get("memory_query", "")
-    old_plan = previous["plan"] if previous else {}
+def plan_evidence(old_plan, args):
     hypothesis = args.get("hypothesis") or old_plan.get("hypothesis")
     findings = list(old_plan.get("findings", []))
     for finding in args.get("findings", []):
@@ -381,6 +425,18 @@ def call_tool(store, config, client, name, args):
             findings.append({"id": f"f{len(findings) + 1}", **finding})
     if not hypothesis or not findings:
         raise ValueError("Include a hypothesis and at least one sourced finding from read-only investigation.")
+    return hypothesis, findings
+
+
+def plan_task(store, config, client, args, previous, project, agents):
+    thread = args["thread"]
+    limits = config[client]["limits"]
+    parallel = limits.get("parallel", 4)
+    name = "revise" if previous else "plan"
+    tier = args.get("tier", previous["tier"] if previous else "focused")
+    query = args.get("memory_query", "")
+    old_plan = previous["plan"] if previous else {}
+    hypothesis, findings = plan_evidence(old_plan, args)
     task_data = {
         "request": args["request"], "tier": tier,
         "hypothesis": hypothesis, "findings": findings[-8:],
@@ -420,6 +476,28 @@ def clipped(text, length):
     return text[:half] + "\n…\n" + text[-half:]
 
 
+def route_prompt(store, config, client, thread, turn, root, prompt):
+    if re.fullmatch(r"(?:hi|hello|thanks|thank you|ok(?:ay)?|yes|no|continue|keep going|"
+                    r"status(?: update)?|what['’]s the status|any updates?)[.!?]?", prompt, re.IGNORECASE) or re.fullmatch(
+        r"fix (?:a|the) typo in [\w./-]+[.!]?", prompt, re.IGNORECASE
+    ):
+        return {"complexity": "direct", "hypothesis": ""}, "local"
+
+    triage = config[client].get("triage", {})
+    fingerprint = hashlib.sha256(json.dumps([thread, root, triage, prompt], sort_keys=True).encode()).hexdigest()
+    routing = store.cached_route(fingerprint)
+    if routing:
+        return routing, "cache"
+    try:
+        routing, _ = track_model(store, config, client, "triage", TRIAGE,
+                                 {"request": clipped(prompt, 2000), "truncated": len(prompt) > 2000}, ROUTE,
+                                 phase="triage", thread=thread, turn=turn)
+    except (OSError, ValueError, KeyError):
+        return {"complexity": "unavailable", "hypothesis": ""}, None
+    store.cache_route(fingerprint, routing)
+    return routing, None
+
+
 def prompt_hook(store, config, client, event):
     if not isinstance(event, dict):
         return {}
@@ -437,41 +515,24 @@ def prompt_hook(store, config, client, event):
     store.bind_project(client, thread, root)
     _, base, project = store.profiles(client, thread)
     config, _ = effective_settings(config, client, base, project)
-    triage = config[client].get("triage", {})
-    fingerprint = hashlib.sha256(json.dumps([thread, root, triage, prompt], sort_keys=True).encode()).hexdigest()
-    skipped = None
-    if re.fullmatch(r"(?:hi|hello|thanks|thank you|ok(?:ay)?|yes|no|continue|keep going|"
-                    r"status(?: update)?|what['’]s the status|any updates?)[.!?]?", prompt, re.IGNORECASE) or re.fullmatch(
-        r"fix (?:a|the) typo in [\w./-]+[.!]?", prompt.strip(), re.IGNORECASE
-    ):
-        skipped = "local"
-        routing = {"complexity": "direct", "hypothesis": ""}
-    else:
-        routing = store.cached_route(fingerprint)
-        if routing:
-            skipped = "cache"
-    if routing is None:
-        try:
-            routing, _ = track_model(store, config, client, "triage", TRIAGE,
-                                     {"request": clipped(prompt, 2000), "truncated": len(prompt) > 2000}, ROUTE,
-                                     phase="triage", thread=thread, turn=turn)
-        except (OSError, ValueError, KeyError):
-            routing = {"complexity": "unavailable", "hypothesis": ""}
-        else:
-            store.cache_route(fingerprint, routing)
+    routing, skipped = route_prompt(store, config, client, thread, turn, root, prompt)
     route = routing["complexity"]
     if not all(store.model_budget(thread, client, client_limits(config, client)).values()):
         route = "budget"
     delegated = route in {"focused", "complex"}
     store.set_prompt_gate(thread, turn, delegated, client=client, route=route, skipped=skipped)
+    scope = next_scope(root, base, project)
+    return hook_context(client, thread, turn, route, routing, scope)
+
+
+def hook_context(client, thread, turn, route, routing, scope):
     context = f"Task delegation route {route}. Main-thread memory key {thread}. Turn {turn}. "
     if route == "budget":
         context += "Model limit reached or usage unknown. Reconcile active workers and continue locally without model calls."
         return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}
     context += "For steering on active work, reconcile workers and call task_delegation revise with the task ID, revision and turn."
-    if delegated or route == "unavailable":
-        if base is None or (root and project is None):
-            scope = "client" if base is None else "project"
+    if route in {"focused", "complex", "unavailable"}:
+        if scope:
             context += f" Optional setup for {client}: inspect task_delegation setup, then apply {scope} scope if needed."
         native = "Claude subagent" if client == "claude" else "Codex agent"
         context += f" Use each step's agent hint only if it matches an available {native} type and scope."

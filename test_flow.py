@@ -129,6 +129,24 @@ class DelegationFlow(unittest.TestCase):
         self.assertEqual([review["result"]["verdict"] for review in exported["reviews"]],
                          ["needs_work", "complete", "complete"])
 
+    def verify_setup(self, tool, client, log):
+        initial = tool("setup")
+        self.assertEqual(initial["client"], client)
+        self.assertEqual(initial["next_scope"], "client")
+        self.assertEqual(initial["project_root"], str(log.parent.resolve()))
+        self.assertIn("error", tool("setup", action="apply", scope="project"))
+        self.assertIn("error", tool("setup", action="apply", scope="client", models={"focused": "--flag"}))
+        base = tool("setup", action="apply", scope="client", parallel=2,
+                    agents={"implementer": "native-dev"}, models={"complex": "fixture-advanced"})
+        self.assertEqual(base["next_scope"], "project")
+        self.assertEqual(base["models"]["complex"], "fixture-advanced")
+        self.assertIn("error", tool("setup", action="apply", scope="project", models={"triage": "wrong"}))
+        project = tool("setup", action="apply", scope="project", parallel=1, agents={"implementer": "test-dev"})
+        self.assertEqual(project["project_profile"]["markers"], ["tests"])
+        self.assertEqual(project["limits"]["parallel"], 1)
+        self.assertIsNone(project["next_scope"])
+        return initial
+
     def verify_workflow(self, process, run_hook, edit, thread, turn, log, client):
         sequence = 0
 
@@ -150,21 +168,7 @@ class DelegationFlow(unittest.TestCase):
         catalog = {entry["name"] for entry in rpc("tools/list", {})["tools"]}
         self.assertIn("review", catalog)
         self.assertIn("setup", catalog)
-        initial = tool("setup")
-        self.assertEqual(initial["client"], client)
-        self.assertEqual(initial["next_scope"], "client")
-        self.assertEqual(initial["project_root"], str(log.parent.resolve()))
-        self.assertIn("error", tool("setup", action="apply", scope="project"))
-        self.assertIn("error", tool("setup", action="apply", scope="client", models={"focused": "--flag"}))
-        base = tool("setup", action="apply", scope="client", parallel=2,
-                    agents={"implementer": "native-dev"}, models={"complex": "fixture-advanced"})
-        self.assertEqual(base["next_scope"], "project")
-        self.assertEqual(base["models"]["complex"], "fixture-advanced")
-        self.assertIn("error", tool("setup", action="apply", scope="project", models={"triage": "wrong"}))
-        project = tool("setup", action="apply", scope="project", parallel=1, agents={"implementer": "test-dev"})
-        self.assertEqual(project["project_profile"]["markers"], ["tests"])
-        self.assertEqual(project["limits"]["parallel"], 1)
-        self.assertIsNone(project["next_scope"])
+        initial = self.verify_setup(tool, client, log)
         plan_input = {
             "tier": "complex", "request": "Fix the cache", "turn": turn,
             "hypothesis": "The keys differ.",
@@ -302,6 +306,43 @@ class RoutingTests(unittest.TestCase):
             self.assertEqual(profile()["limits"]["parallel"], 1)
             self.assertEqual(ask.call_count, 3)
 
+    def test_setup_hint_does_not_apply_profiles(self):
+        root = self.path.parent
+        (root / ".git").mkdir()
+        (root / ".git" / "HEAD").touch()
+        event = {"hook_event_name": "UserPromptSubmit", "session_id": "session",
+                 "prompt": "Investigate", "cwd": str(root)}
+        args = {"thread": self.thread}
+        def submit():
+            return prompt_hook(self.store, self.config, "codex", event)["hookSpecificOutput"]["additionalContext"]
+
+        with patch("delegate.ask", side_effect=self.classify):
+            self.assertIn("apply client scope", submit())
+            self.assertEqual(self.store.profiles("codex", self.thread), (str(root.resolve()), None, None))
+            call_tool(self.store, self.config, "codex", "setup", dict(args, action="apply", scope="client"))
+            self.assertIn("apply project scope", submit())
+            with self.assertRaisesRegex(ValueError, "native agent"):
+                call_tool(self.store, self.config, "codex", "setup",
+                          dict(args, action="apply", scope="project", agents={"explorer": "bad name"}))
+            self.assertIsNone(self.store.profiles("codex", self.thread)[2])
+            call_tool(self.store, self.config, "codex", "setup",
+                      dict(args, action="apply", scope="project", parallel=1))
+            self.assertNotIn("Optional setup", submit())
+        reopened = Store(self.path)
+        self.addCleanup(reopened.db.close)
+        profile = call_tool(reopened, self.config, "codex", "setup", args)
+        self.assertEqual(profile["project_profile"]["parallel"], 1)
+        self.assertFalse((root / ".deleg8r").exists())
+
+    def test_path_validation_and_role_assignment(self):
+        step = {"id": "edit", "brief": "Change", "mode": "write", "paths": [], "needs": []}
+        for paths in ([], ["."], ["/abs"], ["../file"], ["a//b"], ["src/*"]):
+            with self.subTest(paths=paths), self.assertRaises(ValueError):
+                apply_plan_rules({"steps": [dict(step, paths=paths)]}, "focused")
+        mixed = dict(step, paths=["tests/a.py", "src/a.py"])
+        plan = apply_plan_rules({"steps": [mixed]}, "focused")
+        self.assertEqual(plan["steps"][0]["role"], "implementer")
+
     def test_cache_expiry_and_disabled_planner(self):
         with patch("delegate.ask", side_effect=self.classify) as ask:
             self.hook("Check storage")
@@ -339,7 +380,8 @@ class RoutingTests(unittest.TestCase):
             self.store.report(self.thread, "codex", task["id"], 1, "a", "running", "", usage=usage)
         report(input_tokens=10, tools=[{"name": "Read", "calls": 3}])
         for invalid in ({"input_tokens": 9}, {"cached_input_tokens": 11},
-                        {"tools": [{"name": "Read", "calls": 2}]}, {"tools": []}):
+                        {"tools": [{"name": "Read", "calls": 2}]}, {"tools": []},
+                        {"tools": [{"name": "Read", "calls": 3}] * 2}):
             with self.assertRaises(ValueError):
                 report(**invalid)
         summary = self.store.usage_summary(self.thread, "codex")
