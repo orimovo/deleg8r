@@ -17,7 +17,7 @@ deleg8r update
 deleg8r version
 ```
 
-The installer and `deleg8r update` resolve the lightweight `latest` tag once and download the archive by commit SHA. A missing or invalid tag stops the update. `deleg8r version` prints the installed commit SHA. Older launchers use their existing updater once to pick up the tag-aware installer, then follow `latest` on subsequent updates. Your database, model overrides, and client settings stay in place. Restart active clients to reload the MCP process. Updates also configure PATH. If you need to run the update before opening a new terminal, use `~/.local/bin/deleg8r update`.
+The installer and `deleg8r update` resolve the lightweight `latest` tag once and download the archive by commit SHA. A missing or invalid tag stops the update. `deleg8r version` prints the installed commit SHA. Older launchers use their existing updater once to pick up the tag-aware installer, then follow `latest` on subsequent updates. Your database, model overrides, and client settings stay in place. Installed MCP servers check the active release between requests. An in-flight call finishes once, then the next call loads the updated handlers, model settings and database code. A failed reload keeps the previous handler active and retries on the next call. Hosts that support tool list changes receive a refresh notification. Reconnect once when upgrading from a release without live reload. Manual source checkouts still need a restart. Updates also configure PATH. If you need to run the update before opening a new terminal, use `~/.local/bin/deleg8r update`.
 
 Install files and SQLite state are stored in `${XDG_DATA_HOME:-$HOME/.local/share}/deleg8r`. You can place your own `models.json` there to override the bundled model and timeout settings.
 
@@ -51,17 +51,31 @@ The monitor uses the canvas when Textual is available. Tab or keys 1–9 select 
 
 Copy the full task ID from the monitor details or MCP `status` result. The JSON export includes the current plan, reports, tests, review history with revisions and verdicts, model usage and duration, MCP call counts and errors, and reported worker usage. Exports include task evidence. Review history starts with reviews recorded after upgrading.
 
-### Dashboard for one chat
+### Find a chat and open its dashboard
 
 ```sh
-deleg8r dashboard --chat CHAT_KEY
+deleg8r chat
+deleg8r chats
+deleg8r chats --here
+deleg8r chats kscript
+deleg8r dashboard
+deleg8r usage --chat eb25ad38
 ```
 
-Use the main-thread memory key from the chat's Deleg8r routing context. You can also set `DELEG8R_CHAT` and run `deleg8r dashboard` without arguments. The dashboard accepts the same `--db` option as the monitor.
+`chat` prints the selected key. `chats` (alias `index`) lists local chat keys, last activity, prompt and task counts, client and project path. An asterisk marks a detected host session. Filter by project, client or key text, use `--here` for this project, or add `--json` for scripts. This index contains local paths. Review it before sharing.
+
+`dashboard`, `usage`, `transcript` and `chat` use the following order.
+
+1. An explicit `--chat` key or unique prefix of at least four characters.
+2. The `DELEG8R_CHAT` environment variable.
+3. The host session from `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`, when available.
+4. A single chat for the current project. If several match, choose one from the list with `--chat`.
+
+Use `--client codex` or `--client claude` to narrow the search. Use `--db` for a project-specific database. If you previously exported a fixed key, run `unset DELEG8R_CHAT` to restore automatic selection.
 
 Use F1 for **Timeline**, F2 for **Stats**, and F3 for **Graph**. Stats aggregate recorded activity for this chat, including task-linked MCP calls. Graph follows the newest prompt by default. Select any timeline row and press Enter to keep following that prompt or task across tab switches. This also works before the prompt has a plan.
 
-Both commands use plain text when piped or with `--plain`. For the monitor, `--tail 0` shows only new events and `--once` prints history and exits. `stats`, `monitor`, and `export` accept `--db /absolute/path/state.sqlite3` for project-only setups. Restart active clients after updating so their MCP process can record new events.
+Both commands use plain text when piped or with `--plain`. For the monitor, `--tail 0` shows only new events and `--once` prints history and exits. `stats`, `monitor`, and `export` accept `--db /absolute/path/state.sqlite3` for project-only setups.
 
 Worker handoffs appear when the native host calls `report`. For new plans the host must send the real worker name as `agent_name` when reporting `running`, and later reports for the step inherit it. The monitor shows `agent=unreported` for legacy reports or blocked dispatches without a name. It displays activity metadata without including prompts, worker briefs, or report evidence.
 
@@ -130,14 +144,13 @@ Call the MCP `setup` tool with `{"thread":"<memory key>"}` to inspect the active
 
 ### Updates and migrations
 
-`deleg8r update` checks stored client profile versions without re-registering clients. Restart active clients after updating. Each project gets its version check on the next visit, so inactive checkouts remain untouched. Current files are reused. Older files gain missing defaults and refreshed detection while retaining client overrides. Existing SQLite project preferences stay private and take precedence until you explicitly apply or reset that project. Deleg8r leaves malformed, oversized, symlinked or newer configuration files untouched and reports a warning through `setup`.
+`deleg8r update` checks stored client profile versions without re-registering clients. Each project gets its version check on the next visit, so inactive checkouts remain untouched. Current files are reused. Older files gain missing defaults and refreshed detection while retaining client overrides. Existing SQLite project preferences stay private and take precedence until you explicitly apply or reset that project. Deleg8r leaves malformed, oversized, symlinked or newer configuration files untouched and reports a warning through `setup`.
 
 ## Debug delegation costs
 
-Use the memory key from the hook context. The CLI defaults to Codex. Add `--client claude` for Claude Code.
+Use the current chat or supply a key from `deleg8r chats`.
 
 ```sh
-export DELEG8R_CHAT='<memory key>'
 deleg8r usage
 deleg8r transcript --limit 50
 deleg8r transcript --for-llm > optimisation.json

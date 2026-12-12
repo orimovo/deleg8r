@@ -22,7 +22,7 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 
-from delegate import call_tool, dispatch
+from delegate import call_tool, dispatch, thread_key
 from installer import FILES, curses, textual_graph
 from store import Store
 
@@ -101,6 +101,79 @@ class InstallTest(unittest.TestCase):
         failed = self.run_command(self.launcher, "update", check=False)
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), updated)
+
+    def test_live_mcp_update_preserves_buffered_requests(self):
+        source = self.source / "delegate.py"
+        original = source.read_text()
+        # Hold the first ping while the installer switches the release under this process.
+        held_ping = """if method == "ping" and params.get("hold"):
+        marker = Path("started")
+        with marker.open("a") as log:
+            log.write("once")
+        while not Path("resume").exists():
+            time.sleep(0.02)
+        return {"release": "old"}
+    if method == "ping":"""
+        source.write_text(original.replace('if method == "ping":', held_ping))
+        self.publish("First live version")
+        self.install("--no-setup")
+        home = Path(self.env["HOME"])
+        proc = subprocess.Popen([self.launcher, "serve", "--client", "codex"], cwd=home, env=self.env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                bufsize=0, text=True)
+        def request(number, method="ping", **params):
+            frame = {"jsonrpc": "2.0", "method": method, "params": params}
+            if number is not None:
+                frame["id"] = number
+            return json.dumps(frame) + "\n"
+
+        try:
+            proc.stdin.write(request(1, "initialize") + request(2, hold=True) +
+                             request(None, "notifications/initialized") + request(3))
+            proc.stdin.flush()
+            deadline = time.monotonic() + 8
+            while not (home / "started").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue((home / "started").exists())
+            source.write_text(original.replace('if method == "ping":',
+                'if method == "ping":\n        return {"release": "new", "setting": config["marker"]}'))
+            (self.source / "models.json").write_text('{"marker":"bundled"}')
+            self.publish("Next live version")
+            self.run_command(self.launcher, "update")
+            (home / "resume").touch()
+            self.assertTrue(json.loads(proc.stdout.readline())["result"]["capabilities"]["tools"]["listChanged"])
+            self.assertEqual(json.loads(proc.stdout.readline())["result"], {"release": "old"})
+            self.assertEqual(json.loads(proc.stdout.readline())["method"], "notifications/tools/list_changed")
+            self.assertEqual(json.loads(proc.stdout.readline())["result"], {"release": "new", "setting": "bundled"})
+            (self.state / "models.json").write_text("invalid")
+            self.publish("Broken config")
+            self.run_command(self.launcher, "update")
+            proc.stdin.write(request(4))
+            proc.stdin.flush()
+            self.assertEqual(json.loads(proc.stdout.readline())["result"]["setting"], "bundled")
+            (self.state / "models.json").write_text('{"marker":"override"}')
+            proc.stdin.write(request(5))
+            proc.stdin.flush()
+            self.assertEqual(json.loads(proc.stdout.readline())["method"], "notifications/tools/list_changed")
+            self.assertEqual(json.loads(proc.stdout.readline())["result"]["setting"], "override")
+            (self.state / "models.json").write_text('{"marker":"refreshed"}')
+            self.run_command(self.launcher, "update")
+            remember = request(6, "tools/call", name="remember", arguments={
+                "thread": "live-chat", "key": "k", "kind": "fact", "text": "private"})
+            out, err = proc.communicate(remember + request(7), timeout=10)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn("reload failed", err)
+            frames = [json.loads(line) for line in out.splitlines()]
+            self.assertEqual([frame.get("id") for frame in frames], [None, 6, 7])
+            self.assertEqual(frames[2]["result"]["setting"], "refreshed")
+            self.assertEqual((home / "started").read_text(), "once")
+            self.assertIn("live-chat", self.run_command(self.launcher, "chats").stdout)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                pipe.close()
 
     def test_update_migrates_client_defaults_without_touching_projects(self):
         self.install("--no-setup")
@@ -302,6 +375,51 @@ class InstallTest(unittest.TestCase):
         with self.terminal("monitor", "--once") as (master, process):
             self.expect_terminal(master, b"agent=Dev Agent")
             self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_chat_selection_and_index(self):
+        self.install("--no-setup")
+        store = Store(self.state / "state.sqlite3")
+        self.addCleanup(store.db.close)
+        for key in ("DELEG8R_CHAT", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+            self.env.pop(key, None)
+        def cli(*args, **kwargs):
+            return self.run_command(self.launcher, *args, **kwargs).stdout.strip()
+
+        root = self.env["HOME"]
+        current = thread_key("codex", "current")
+        other = thread_key("claude", "other")
+        store.bind_project("codex", current, root)
+        store.set_prompt_gate(current, "one", False, client="codex", route="direct")
+        store.record_model_usage("codex", "triage", "private", current, "one", None, 1,
+                                 {"input_tokens": 8, "output_tokens": 1})
+        self.assertEqual(cli("chat"), current)
+        store.bind_project("claude", other, root)
+        store.create_task(other, "claude", "focused", {"goal": "PRIVATE", "steps": []})
+        store.bind_project("codex", "abcd1234", root + "-sibling")
+        store.bind_project("codex", "abcd5678", root + "-sibling")
+        for options in ((), ("--chat", "abcd")):
+            failed = self.run_command(self.launcher, "chat", *options, check=False)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("deleg8r chats", failed.stderr)
+        self.env["CODEX_THREAD_ID"] = "current"
+        self.assertEqual(cli("chat"), current)
+        self.assertEqual(json.loads(cli("usage"))["totals"]["known_tokens"], 9)
+        self.assertEqual(json.loads(cli("transcript"))["totals"]["known_tokens"], 9)
+        rows = json.loads(cli("index", "--here", "--json"))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([r["thread"] for r in rows if r["current"]], [current])
+        self.assertEqual(sum(r["prompts"] for r in rows), 1)
+        self.assertEqual(sum(r["tasks"] for r in rows), 1)
+        self.assertNotIn("PRIVATE", cli("chats"))
+        self.assertEqual(json.loads(cli("chats", "%", "--json")), [])
+        self.assertEqual(len(json.loads(cli("chats", "SIBLING", "--json"))), 2)
+        self.env["DELEG8R_CHAT"] = other
+        self.assertEqual(cli("chat"), other)
+        self.assertEqual(cli("chat", "--chat", current[:8]), current)
+        self.env.pop("DELEG8R_CHAT")
+        self.env.pop("CODEX_THREAD_ID")
+        self.env["CLAUDE_CODE_SESSION_ID"] = "other"
+        self.assertEqual(cli("chat"), other)
 
     def test_measure_worker_tokens(self):
         self.install("--no-setup")

@@ -307,6 +307,27 @@ class Store:
                     self.db.execute("UPDATE profiles SET settings=? WHERE client=? AND root=''",
                                     (json.dumps(settings), name))
 
+    def chat_index(self):
+        """Group activity by owner without reading prompts, task plans or memory."""
+        return [dict(row) for row in self.db.execute(
+            """WITH events AS (
+                 SELECT client,thread,NULL stamp,0 prompt,0 task FROM projects
+                 UNION ALL SELECT p.client,p.thread,a.created,1,0
+                     FROM prompt_activity p JOIN activity a ON a.id=p.event_id
+                 UNION ALL SELECT client,thread,NULL,0,1 FROM tasks
+                 UNION ALL SELECT t.client,t.thread,a.created,0,0
+                     FROM activity a JOIN tasks t ON t.id=a.task_id
+                 UNION ALL SELECT client,thread,created,0,0 FROM model_usage
+                 UNION ALL SELECT client,thread,created,0,0 FROM tool_metrics
+                 UNION ALL SELECT t.client,t.thread,r.created,0,0
+                     FROM task_reviews r JOIN tasks t ON t.id=r.task_id
+               )
+               SELECT client,thread,coalesce(root,'') root,max(stamp) updated,
+                      sum(prompt) prompts,sum(task) tasks
+               FROM events LEFT JOIN projects USING(client,thread)
+               GROUP BY client,thread ORDER BY updated DESC,client,thread"""
+        )]
+
     def bind_project(self, client, thread, root):
         with self.db:
             self.db.execute(
