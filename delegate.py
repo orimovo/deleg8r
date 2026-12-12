@@ -14,7 +14,7 @@ import uuid
 from itertools import islice
 from pathlib import Path, PurePosixPath
 
-from models import FINDING, PLAN, ROUTE, TEST_RESULT, array, ask, choice, integer, object_schema, string, validate
+from models import FINDING, PLAN, ROUTE, TEST_RESULT, PlanSizeError, array, ask, choice, integer, object_schema, string, validate
 from store import PROFILE_VERSION, Store, project_file, project_sample
 
 
@@ -327,9 +327,13 @@ def paths_overlap(paths, owned):
     return any(a == b or a in b.parents or b in a.parents for a in paths for b in owned)
 
 
+STEP_LIMITS = {"focused": 2, "complex": PLAN["properties"]["steps"]["maxItems"]}
+
+
 def apply_plan_rules(plan, tier):
-    if len(plan["steps"]) > (2 if tier == "focused" else 4):
-        raise ValueError(f"The {tier} plan has too many steps")
+    limit = STEP_LIMITS[tier]
+    if len(plan["steps"]) > limit:
+        raise PlanSizeError(f"The {tier} plan has too many steps (maximum {limit})")
     earlier = {}
     for step in plan["steps"]:
         step_id = step["id"]
@@ -566,18 +570,28 @@ def plan_task(store, config, client, args, previous, project, agents):
         instruction = PLANNER
         started = time.monotonic()
         for attempt in range(2):
-            response, model_call = track_model(store, config, client, tier, instruction, task_data, PLAN,
-                                               phase=name, thread=thread, turn=turn, task_id=args.get("task_id"))
             try:
+                response, model_call = track_model(
+                    store, config, client, tier, instruction, task_data, PLAN,
+                    phase=name, thread=thread, turn=turn, task_id=args.get("task_id"),
+                )
                 plan = apply_plan_rules(response, tier)
                 break
-            except StepPathError:
+            except (StepPathError, PlanSizeError) as error:
                 settings = config[client][tier]
                 remaining = int(settings["seconds"] - (time.monotonic() - started))
                 if attempt or remaining < 1 or not all(store.model_budget(thread, client, limits).values()):
                     raise
                 config = {**config, client: {**config[client], tier: {**settings, "seconds": remaining}}}
-                instruction += "\nThe previous plan failed path validation. Regenerate with concrete paths. Never widen write scope."
+                if isinstance(error, PlanSizeError):
+                    limit = STEP_LIMITS[tier]
+                    instruction += (
+                        f"\nThe previous plan exceeded the {tier} limit. Return at most {limit} steps. "
+                        "Combine related work or assign remaining work to the host in the goal. "
+                        "Preserve all requirements and checks. Never widen write scope."
+                    )
+                else:
+                    instruction += "\nThe previous plan failed path validation. Regenerate with concrete paths. Never widen write scope."
         plan = finish_plan(plan, previous, hypothesis, findings)
     except (OSError, ValueError, KeyError):
         if turn and not all(store.model_budget(thread, client, limits).values()):

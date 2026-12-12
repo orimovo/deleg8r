@@ -33,6 +33,10 @@ def integer(minimum, maximum):
     return {"type": "integer", "minimum": minimum, "maximum": maximum}
 
 
+class PlanSizeError(ValueError):
+    pass
+
+
 def validate(value, schema, label="input"):
     kind = schema["type"]
     expected = {"string": str, "object": dict, "array": list, "integer": int}[kind]
@@ -45,6 +49,8 @@ def validate(value, schema, label="input"):
         for key, item in value.items():
             validate(item, fields[key], f"{label}.{key}")
     elif kind == "array":
+        if schema is PLAN["properties"]["steps"] and len(value) > schema["maxItems"]:
+            raise PlanSizeError("The plan has too many steps")
         if not schema["minItems"] <= len(value) <= schema["maxItems"]:
             raise ValueError(f"{label} has an invalid number of entries")
         for item in value:
