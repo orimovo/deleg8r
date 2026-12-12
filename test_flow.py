@@ -176,6 +176,14 @@ class DelegationFlow(unittest.TestCase):
         self.assertIn("review", catalog)
         self.assertIn("setup", catalog)
         initial = self.verify_setup(tool, client, log)
+        descriptions = {entry["name"]: entry["description"] for entry in rpc("tools/list", {})["tools"]}
+        for name in ("plan", "revise", "review"):
+            self.assertIn(client + " CLI", descriptions[name])
+            self.assertIn("fixture-advanced", descriptions[name])
+            self.assertNotIn(initial["models"]["complex"], descriptions[name])
+        for name in ("plan", "revise"):
+            self.assertIn(initial["models"]["focused"], descriptions[name])
+        self.assertNotIn(initial["models"]["focused"], descriptions["review"])
         plan_input = {
             "tier": "complex", "request": "Fix the cache", "turn": turn,
             "hypothesis": "The keys differ.",

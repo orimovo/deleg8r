@@ -110,6 +110,8 @@ Default model names, effort and deadlines are in [models.json](models.json). For
 
 The MCP runs locally. Uncached model triage can send up to 2,000 characters of the prompt through the registered client's CLI. Planning and revision can send task details, findings, project hints, recalled notes and prior work. Complex review can also send evidence. Check that the model destination is approved for the data involved. Hook trust alone does not establish this.
 
+The MCP tool descriptions show the CLI and configured model names when the client lists tools. After changing models, refresh the tool list or use `setup` with `action="inspect"` to check the current settings. Model names alone do not verify the provider endpoint or grant permission to share repository data.
+
 Include known repository-relative files or directories in findings when permitted. For example, use `src/parser.py` or `tests`. Generated steps cannot use globs, line numbers, absolute paths or trailing slashes. Only reads can use `[]` or `.` for the whole repository. Focused plans allow up to two steps and complex plans allow up to four. Revisions inherit the current tier unless you pass a new one. Set `tier` to `complex` when you need three or four distinct steps. Invalid scopes and oversized plans share one retry within the original tier, timeout and model budget. Both calls count towards usage. A failed retry leaves any existing revision intact.
 
 ## Automatic client and project setup
