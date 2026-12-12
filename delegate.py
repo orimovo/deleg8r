@@ -100,12 +100,15 @@ TOOLS = {
                       ("memory_query", "evidence_query")),
     ),
     "plan": (
-        "Send the brief, hypothesis and findings to the registered client's model via its CLI for worker briefs and a test matrix. Include known relative paths. Use only approved data.",
+        "Send the request, hypothesis, findings, project hints and optional recalled notes via {client} CLI "
+        "for worker briefs and a test matrix. Include known relative paths. Configured models are "
+        "focused ({focused}) and complex ({complex}). Use only approved data.",
         object_schema({"thread": THREAD, **PLAN_INPUT}, ("memory_query", "turn")),
     ),
     "revise": (
-        "Reuse the current plan locally for plain continuations. For changes, send steering and compact prior evidence "
-        "to the registered client's model via its CLI. Reconcile active workers first.",
+        "Reuse eligible continuations locally. Otherwise send steering, prior evidence, project hints and optional "
+        "recalled notes via {client} CLI. Inherits the task tier unless specified. Configured models are "
+        "focused ({focused}) and complex ({complex}). Reconcile workers first. Use only approved data.",
         object_schema({**TASK, "revision": integer(1, 1000000), **PLAN_INPUT},
                       ("tier", "memory_query", "hypothesis", "findings", "turn")),
     ),
@@ -122,7 +125,8 @@ TOOLS = {
                       ("tests", "agent_name", "usage")),
     ),
     "review": (
-        "Bundle final test results and the delivered snapshot. Verifies required rows and asks the planner to review complex work.",
+        "Verify required checks locally. Complex review sends prior work, snapshot, integration evidence "
+        "and test results via {client} CLI to {complex}. Use only approved data.",
         object_schema({**TASK, "revision": integer(1, 1000000), "snapshot": string(160),
                        "integration_evidence": string(650), "tests": array(TEST_RESULT, 8)}, ("tests",)),
     ),
@@ -853,8 +857,17 @@ def dispatch(store, config, client, method, params):
     if method == "ping":
         return {}
     if method == "tools/list":
+        # Model overrides are client-wide, so listing tools needs no project or thread.
+        _, base, _ = store.profiles(client, "")
+        effective, _ = effective_settings(config, client, base, None)
+        models = {}
+        for tier in ("focused", "complex"):
+            model = effective[client].get(tier, {}).get("model")
+            models[tier] = model if isinstance(model, str) and re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}", model
+            ) else "unknown model"
         return {"tools": [
-            {"name": name, "description": description, "inputSchema": schema,
+            {"name": name, "description": description.format(client=client, **models), "inputSchema": schema,
              "annotations": {"readOnlyHint": name in {"recall", "handoff", "status", "usage"}}}
             for name, (description, schema) in TOOLS.items()
         ]}
