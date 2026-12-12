@@ -86,12 +86,41 @@ Merge the two snippets for each client into the project files named in the outpu
 
 Default model names, effort and deadlines are in [models.json](models.json). For manual setup, generate both snippets with `--models /absolute/path/models.json` to use an override. The adapter reuses the signed-in CLI. A triage timeout leaves the host free to choose its route. Claude gets a configured output-token ceiling. Codex triage uses short input, low effort, a small structured response and a deadline.
 
+## Configure the host and project from a chat
+
+Once the MCP is connected, ask Claude Code or Codex to call `task_delegation.setup` with the thread key from the hook. The CLI command `deleg8r setup` handles registration. The MCP tool tunes an existing connection without launching a model, running project commands or changing client files.
+
+1. Inspect with `{"thread":"<memory key>"}`. Check the detected client, project root, effective tier models, worker mappings, limits and `next_scope`. The registration's `--client` selects the adapter. The tool cannot see your account entitlement or enumerate native workers.
+2. Apply the client profile first. For example, if the host advertises a read-only worker named `explorer`, call `{"thread":"<memory key>","action":"apply","scope":"client","agents":{"explorer":"explorer"},"parallel":2}`. Map any of `explorer`, `reviewer`, `implementer` and `test-writer` to confirmed native types. An optional `models` object overrides selected `triage`, `focused` or `complex` model IDs for this client. Omit it to inherit the models file. Confirm availability before overriding a model. A client profile applies to all of that client's projects in this database.
+3. Verify the root, then apply `{"thread":"<memory key>","action":"apply","scope":"project","parallel":1}`. The hook uses its absolute working directory and finds the nearest Git repository or worktree, falling back to the directory itself. Project setup checks a fixed list of filenames for guidance, build and test markers. The planner receives matching names without file contents or the root path. Project worker mappings override individual client mappings. The lowest configured parallel limit wins. Project scope cannot change models or raise budgets.
+
+Profiles and hook working roots persist in local SQLite. Settings take effect on the next call or prompt. Existing plans keep their worker hints until revised. Apply replaces the selected scope, so include settings you want to retain. Use `{"thread":"<memory key>","action":"reset","scope":"project"}` to remove that override, or select `client` to reset only the client defaults. Other projects and hosts retain their profiles. If no working directory is available, client setup still works. Setup is optional.
+
+## Usage and limits
+
+Call the read-only MCP tool `usage` with `{"thread":"<memory key>"}` from the prompt hook. Add `"task_id":"<id>"` to narrow the totals to one task across its revisions. The thread view also includes direct prompts, failed planning attempts and calls without task IDs recorded since this upgrade.
+
+- `phases` shows deleg8r model calls by phase. `workers` includes the latest cumulative report per step and revision. Send `usage` with `report` when available. Omitted counters carry forward. Include the full tool list with unique names when updating it. Cumulative counts cannot decrease.
+- `totals.known_tokens` adds measured input and output once. Cached input is already included. `incomplete` counts records missing input or output, and `steps_without_usage` counts reported steps with no usage record. The native host's own chat and unreported workers are outside these totals.
+- `mcp_calls` counts prior tool calls by name, including failures. `worker_tool_calls` counts tools reported by workers separately.
+- `estimated_tokens_saved` estimates avoided triage only. It multiplies local and cache skips by the mean input plus output of complete triage measurements for this client and thread, rounded to whole tokens. For example, two skips and a 100-token mean give an estimate of 200. With skips and no samples it returns `null`. This baseline assumes one classification per prompt and can change as samples accrue. It excludes provider caching discounts, worker context savings and any cost of doing the whole task without delegation.
+
+To control overhead, add an optional `limits` object beside `triage`, `focused` and `complex` in either client section of your models override. Restart the client after editing.
+
+```json
+"limits": {"model_calls": 12, "model_tokens": 20000, "parallel": 2}
+```
+
+Calls and tokens default to unlimited. They cover deleg8r model attempts per client and thread, including failures. Set either to zero to disable new model calls. `thread_remaining` shows configured balances even on task queries. Token limits check measured usage before each call. A final call can exceed the threshold. An in-flight or unmeasured call leaves the token balance unknown and stops further model calls while that limit applies. The host can continue locally. Complex review still requires its model call. These controls cannot enforce provider account quotas or native worker spending.
+
+`parallel` limits running steps per task (1–4, default 4). Dispatch only the returned `ready` IDs and report each as running. Match the suggested `role` to an available native agent. Read steps use an explorer or reviewer, test-only writes use a test writer, and other writes use an implementer. The host controls dispatch and permissions. A role never expands path scope.
+
 ## How a request flows
 
 | Existing action | Bundled data |
 |---|---|
-| Prompt routing | Greeting, thanks and explicit typo-only prompts take the local fast path. Other requests get one lean routing call. A delegated route includes a one-line hypothesis or a question for a scout. |
-| `plan` or `revise` | The host brings the hypothesis and sourced findings from read-only investigation. The selected planner returns work assignments and a small matrix together. A matrix row names a scenario and expected result, whether it is required, and the finding it covers when relevant. |
+| Prompt routing | Greetings, acknowledgements, short status and continuation messages, and typo-only prompts take the local fast path. Identical trimmed prompts reuse a one-hour cache scoped to the thread, root and triage settings. Triage receives at most 2,000 characters with a truncation flag. A delegated route includes a one-line hypothesis or a question for a scout. |
+| `plan` or `revise` | The host brings the hypothesis and sourced findings from read-only investigation. Keep the request within 6,000 characters and supply a memory_query for targeted notes. The selected planner returns work assignments and a small matrix together. A matrix row names a scenario and expected result, whether it is required, and the finding it covers when relevant. |
 | `report` | A worker's progress can include results with matrix IDs, a code snapshot, an outcome, command or manual-check evidence, and an optional baseline. One result can cover several rows when the same evidence establishes the same outcome for each. |
 | `review` | The host bundles final integration evidence and any final test results. The server checks finished steps and current passing results for all required rows locally. It asks the selected model for additional review on complex tasks after those checks pass. |
 

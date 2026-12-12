@@ -11,6 +11,9 @@ import tempfile
 import tomllib
 import unittest
 
+from unittest.mock import patch
+
+from delegate import apply_plan_rules, call_tool, dispatch, prompt_hook, thread_key
 from store import Store
 
 
@@ -78,7 +81,13 @@ class DelegationFlow(unittest.TestCase):
                 shlex.split(hook["command"]), input=json.dumps(event), env=env, text=True,
             ))
 
-        native = {"session_id": "thread-one"}
+        if client == "codex":
+            (root / ".git").mkdir()
+            (root / ".git" / "HEAD").touch()
+        else:
+            (root / ".git").write_text("gitdir: /fixture/worktrees/demo")
+        (root / "tests").mkdir()
+        native = {"session_id": "thread-one", "cwd": str(root / "tests")}
         edit = {**native, "hook_event_name": "PreToolUse",
                 "tool_name": "apply_patch" if client == "codex" else "Edit"}
         prompt = {**native, "hook_event_name": "UserPromptSubmit"}
@@ -100,7 +109,7 @@ class DelegationFlow(unittest.TestCase):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         ) as process:
             try:
-                task_id = self.verify_workflow(process, run_hook, edit, thread, turn, log)
+                task_id = self.verify_workflow(process, run_hook, edit, thread, turn, log, client)
             finally:
                 process.stdin.close()
         self.assertEqual(process.returncode, 0)
@@ -115,10 +124,12 @@ class DelegationFlow(unittest.TestCase):
             self.assertEqual(call["usage"]["input_tokens"], 50)
             self.assertEqual(call["usage"]["output_tokens"], 10)
             self.assertEqual(call["usage"]["cached_input_tokens"], 5)
+            if call["phase"] in ("plan", "review"):
+                self.assertEqual(call["model"], "fixture-advanced")
         self.assertEqual([review["result"]["verdict"] for review in exported["reviews"]],
                          ["needs_work", "complete", "complete"])
 
-    def verify_workflow(self, process, run_hook, edit, thread, turn, log):
+    def verify_workflow(self, process, run_hook, edit, thread, turn, log, client):
         sequence = 0
 
         def rpc(method, params):
@@ -138,6 +149,22 @@ class DelegationFlow(unittest.TestCase):
         self.assertEqual(rpc("initialize", {"protocolVersion": "2025-11-25"})["serverInfo"]["name"], "task-delegation")
         catalog = {entry["name"] for entry in rpc("tools/list", {})["tools"]}
         self.assertIn("review", catalog)
+        self.assertIn("setup", catalog)
+        initial = tool("setup")
+        self.assertEqual(initial["client"], client)
+        self.assertEqual(initial["next_scope"], "client")
+        self.assertEqual(initial["project_root"], str(log.parent.resolve()))
+        self.assertIn("error", tool("setup", action="apply", scope="project"))
+        self.assertIn("error", tool("setup", action="apply", scope="client", models={"focused": "--flag"}))
+        base = tool("setup", action="apply", scope="client", parallel=2,
+                    agents={"implementer": "native-dev"}, models={"complex": "fixture-advanced"})
+        self.assertEqual(base["next_scope"], "project")
+        self.assertEqual(base["models"]["complex"], "fixture-advanced")
+        self.assertIn("error", tool("setup", action="apply", scope="project", models={"triage": "wrong"}))
+        project = tool("setup", action="apply", scope="project", parallel=1, agents={"implementer": "test-dev"})
+        self.assertEqual(project["project_profile"]["markers"], ["tests"])
+        self.assertEqual(project["limits"]["parallel"], 1)
+        self.assertIsNone(project["next_scope"])
         plan_input = {
             "tier": "complex", "request": "Fix the cache", "turn": turn,
             "hypothesis": "The keys differ.",
@@ -147,6 +174,12 @@ class DelegationFlow(unittest.TestCase):
         self.assertTrue(run_hook({**edit, "turn_id": turn}))
         plan = tool("plan", **plan_input)
         self.assertEqual(plan["ready"], ["fix"])
+        self.assertEqual(plan["plan"]["steps"][0]["agent"], "test-dev")
+        data = json.loads(log.read_text().splitlines()[-1])["data"]
+        self.assertEqual((data["host"], data["parallel"], data["project_markers"]), (client, 1, ["tests"]))
+        self.assertNotIn(str(log.parent), json.dumps(data))
+        self.assertEqual(plan["plan"]["steps"][0]["role"], "implementer")
+        self.assertIn("error", tool("plan", **{**plan_input, "request": "x" * 6001}))
         self.assertEqual(plan["plan"]["test_matrix"][0]["id"], "warm")
         self.assertEqual(run_hook({**edit, "turn_id": turn}), {})
         task = {"task_id": plan["task_id"], "revision": plan["revision"]}
@@ -155,7 +188,10 @@ class DelegationFlow(unittest.TestCase):
         self.assertIn("error", tool("report", **task, step_id="fix", status="done", evidence="Patched",
                                     tests=[{**evidence, "check_ids": ["warm", "unknown"]}]))
         self.assertEqual(tool("status", task_id=task["task_id"])["reports"], {})
-        tool("report", **task, step_id="fix", status="done", evidence="Patched", tests=[evidence])
+        tool("report", **task, step_id="fix", status="running", evidence="Started",
+             usage={"input_tokens": 10, "cached_input_tokens": 4})
+        tool("report", **task, step_id="fix", status="done", evidence="Patched", tests=[evidence],
+             usage={"input_tokens": 20, "output_tokens": 7, "tools": [{"name": "Read", "calls": 2}]})
         review = {"snapshot": "final-snapshot", "integration_evidence": "Clean diff and pytest output"}
         self.assertEqual(tool("review", **task, **review)["pending_checks"], {"warm": "stale"})
         verified_evidence = {**evidence, "snapshot": "final-snapshot"}
@@ -170,8 +206,25 @@ class DelegationFlow(unittest.TestCase):
         tool("report", **task, step_id="fix", status="done", evidence="Added check")
         both_checks = {**verified_evidence, "check_ids": ["warm", "cold"]}
         self.assertEqual(tool("review", **task, **review, tests=[both_checks])["verdict"], "complete")
-        calls = [json.loads(line)["kind"].split()[0] for line in log.read_text().splitlines()]
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        for event, key in zip(events[2:], ("work", "previous")):
+            self.assertNotIn("usage", event["data"][key]["reports"]["fix"])
+        calls = [event["kind"].split()[0] for event in events]
         self.assertEqual(calls, ["Classify", "Plan", "Review", "Plan"])
+        usage = tool("usage", task_id=task["task_id"])
+        self.assertEqual(usage["totals"], {"input_tokens": 220, "output_tokens": 47,
+                                         "cached_input_tokens": 24, "known_tokens": 267, "records": 5})
+        self.assertEqual(usage["steps_without_usage"], 1)
+        self.assertEqual(usage["worker_tool_calls"], 2)
+        self.assertEqual(usage["mcp_calls"]["plan"], 1)
+        self.assertEqual(usage["estimated_tokens_saved"], 0)
+        summary = tool("usage")
+        self.assertEqual(summary["estimated_tokens_saved"], 60)
+        self.assertEqual(summary["mcp_calls"]["plan"], 3)
+        reset = tool("setup", action="reset", scope="project")
+        self.assertEqual(reset["agents"]["implementer"], "native-dev")
+        self.assertEqual(reset["limits"]["parallel"], 2)
+        self.assertEqual(tool("setup", action="reset", scope="client"), initial)
         return task["task_id"]
 
     def test_claude(self):
@@ -179,6 +232,173 @@ class DelegationFlow(unittest.TestCase):
 
     def test_codex(self):
         self.run_client("codex")
+
+
+class RoutingTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "state.db"
+        self.store = Store(self.path)
+        self.addCleanup(self.store.db.close)
+        self.thread = thread_key("codex", "session")
+        self.config = {"codex": {"limits": {"parallel": 1}}}
+
+    def hook(self, prompt, turn="one"):
+        return prompt_hook(self.store, self.config, "codex", {
+            "hook_event_name": "UserPromptSubmit", "session_id": "session",
+            "turn_id": turn, "prompt": prompt,
+        })["hookSpecificOutput"]["additionalContext"]
+
+    @staticmethod
+    def classify(*args, on_usage):
+        on_usage("fixture", {"input_tokens": 90, "output_tokens": 10, "cached_input_tokens": 30})
+        return {"complexity": "focused", "hypothesis": "Inspect storage."}
+
+    def test_bounded_prompt_and_persistent_savings(self):
+        with patch("delegate.ask", side_effect=self.classify) as ask:
+            self.assertIn("route direct", self.hook("Any updates?"))
+            self.assertIsNone(self.store.usage_summary(self.thread, "codex")["estimated_tokens_saved"])
+            prompt = "Status update and " + "x" * 4000 + " fix storage"
+            self.hook(prompt, "two")
+            self.hook("  " + prompt, "three")
+            self.assertEqual(ask.call_count, 1)
+            data = ask.call_args.args[4]
+            self.assertTrue(data["truncated"])
+            self.assertLessEqual(len(data["request"]), 2000)
+            self.assertTrue(data["request"].endswith("fix storage"))
+        reopened = Store(self.path)
+        self.addCleanup(reopened.db.close)
+        usage = reopened.usage_summary(self.thread, "codex")
+        self.assertEqual(usage["skipped_triage"], {"local": 1, "cache": 1})
+        self.assertEqual(usage["estimated_tokens_saved"], 200)
+        self.assertEqual(usage["totals"]["known_tokens"], 100)
+        self.assertEqual(reopened.usage_summary(self.thread, "claude")["totals"], {})
+
+    def test_profile_isolation_and_hook_refresh(self):
+        config = self.config
+        config["codex"].update(triage={"model": "default"})
+        config["codex"]["limits"]["parallel"] = 2
+        def profile(client="codex", **options):
+            return call_tool(self.store, config, client, "setup", {"thread": self.thread, **options})
+        event = {"hook_event_name": "UserPromptSubmit", "session_id": "session", "turn_id": "t",
+                 "prompt": "Investigate", "cwd": str(self.path.parent)}
+        with patch("delegate.ask", side_effect=self.classify) as ask:
+            prompt_hook(self.store, config, "codex", event)
+            profile(action="apply", scope="client", parallel=4, models={"triage": "custom"})
+            profile(action="apply", scope="project", parallel=1)
+            output = prompt_hook(self.store, config, "codex", event)
+            self.assertNotIn("Optional setup", output["hookSpecificOutput"]["additionalContext"])
+            self.assertEqual(ask.call_args.args[0]["codex"]["triage"]["model"], "custom")
+            self.assertEqual(config["codex"]["triage"]["model"], "default")
+            self.assertIsNone(profile("claude")["client_profile"])
+            with tempfile.TemporaryDirectory() as other:
+                prompt_hook(self.store, config, "codex", {**event, "cwd": other})
+                self.assertEqual(ask.call_count, 3)
+                self.assertEqual(profile()["next_scope"], "project")
+                self.assertEqual(profile()["limits"]["parallel"], 2)
+                self.assertEqual(profile()["models"]["triage"], "custom")
+            prompt_hook(self.store, config, "codex", event)
+            self.assertEqual(profile()["limits"]["parallel"], 1)
+            self.assertEqual(ask.call_count, 3)
+
+    def test_cache_expiry_and_disabled_planner(self):
+        with patch("delegate.ask", side_effect=self.classify) as ask:
+            self.hook("Check storage")
+            with self.store.db:
+                self.store.db.execute("UPDATE routes SET created=0")
+            self.hook("Check storage", "two")
+            self.assertEqual(ask.call_count, 2)
+            self.config["codex"]["limits"]["model_calls"] = 2
+            for prompt in ("continue", "Check storage", "New work"):
+                context = self.hook(prompt, "three")
+                self.assertNotIn("revise", context)
+                self.assertFalse(self.store.edit_requires_plan(self.thread, "three"))
+            self.assertEqual(ask.call_count, 2)
+
+    def test_foreign_lookup_counts_only_for_caller(self):
+        task = self.store.create_task("other", "codex", "focused", {"steps": []})
+        result = dispatch(self.store, self.config, "codex", "tools/call", {
+            "name": "status", "arguments": {"thread": self.thread, "task_id": task["id"]},
+        })
+        self.assertTrue(result["isError"])
+        self.assertEqual(self.store.usage_summary("other", "codex")["mcp_calls"], {})
+        self.assertEqual(self.store.usage_summary(self.thread, "codex")["mcp_calls"], {"status": 1})
+
+    def test_unscoped_read_and_directory_role(self):
+        plan = apply_plan_rules({"steps": [
+            {"id": "scan", "mode": "read", "paths": [], "brief": "Inspect", "needs": []},
+            {"id": "tests", "mode": "write", "paths": ["tests"], "brief": "Cover", "needs": []},
+        ]}, "focused")
+        self.assertEqual(plan["steps"][1]["needs"], ["scan"])
+        self.assertEqual(plan["steps"][1]["role"], "test-writer")
+
+    def test_invalid_worker_counters_are_atomic(self):
+        task = self.store.create_task(self.thread, "codex", "focused", {"steps": [{"id": "a", "needs": []}]})
+        def report(**usage):
+            self.store.report(self.thread, "codex", task["id"], 1, "a", "running", "", usage=usage)
+        report(input_tokens=10, tools=[{"name": "Read", "calls": 3}])
+        for invalid in ({"input_tokens": 9}, {"cached_input_tokens": 11},
+                        {"tools": [{"name": "Read", "calls": 2}]}, {"tools": []}):
+            with self.assertRaises(ValueError):
+                report(**invalid)
+        summary = self.store.usage_summary(self.thread, "codex")
+        self.assertEqual(summary["worker_tool_calls"], 3)
+        self.assertEqual(summary["workers"]["known_tokens"], 10)
+
+    def test_budget_boundaries(self):
+        limits = self.config["codex"]["limits"]
+        limits.update(model_calls=2, model_tokens=101)
+        with patch("delegate.ask", side_effect=self.classify) as ask:
+            self.assertIn("route focused", self.hook("Investigate storage"))
+            self.assertEqual(self.store.model_budget(self.thread, "codex", limits),
+                             {"model_calls": 1, "model_tokens": 1})
+            limits["model_tokens"] = 100
+            self.assertIn("route budget", self.hook("Fix storage", "two"))
+            self.assertFalse(self.store.edit_requires_plan(self.thread, "two"))
+            limits["model_tokens"] = 99
+            self.assertIn("route budget", self.hook("Fix storage"))
+            limits.update(model_calls=1, model_tokens=500)
+            self.assertIn("route budget", self.hook("Fix storage"))
+            self.assertEqual(ask.call_count, 1)
+        limits["model_calls"] = 3
+        self.store.record_model_usage("codex", "plan", "", self.thread, None, None, 1, {})
+        self.assertIsNone(self.store.model_budget(self.thread, "codex", limits)["model_tokens"])
+        self.assertIn("route budget", self.hook("Fix storage"))
+
+    def test_failed_last_plan_releases_gate(self):
+        self.config["codex"]["limits"]["model_calls"] = 2
+        with patch("delegate.ask", side_effect=self.classify):
+            self.hook("Investigate storage")
+        self.assertTrue(self.store.edit_requires_plan(self.thread, "one"))
+        with patch("delegate.ask", side_effect=ValueError("timeout")), self.assertRaisesRegex(ValueError, "timeout"):
+            call_tool(self.store, self.config, "codex", "plan", {
+                "thread": self.thread, "turn": "one", "request": "Fix", "hypothesis": "Storage",
+                "tier": "focused", "findings": [{"source": "a.py", "observation": "Timeout"}],
+            })
+        self.assertFalse(self.store.edit_requires_plan(self.thread, "one"))
+
+    def test_scope_and_parallel_limit(self):
+        plan = apply_plan_rules({"steps": [
+            {"id": "scan", "mode": "read", "paths": ["src"], "brief": "Inspect", "needs": []},
+            {"id": "tests", "mode": "write", "paths": ["tests/a.py"], "brief": "Cover", "needs": []},
+            {"id": "fix", "mode": "write", "paths": ["src/a.py"], "brief": "Fix", "needs": []},
+            {"id": "check", "mode": "read", "paths": ["src"], "brief": "Review", "needs": []},
+        ]}, "complex")
+        self.assertEqual([step["role"] for step in plan["steps"]],
+                         ["explorer", "test-writer", "implementer", "reviewer"])
+        self.assertEqual(plan["steps"][2]["needs"], ["scan"])
+        task = self.store.create_task(self.thread, "codex", "complex", plan)
+        def report(step, status):
+            return call_tool(self.store, self.config, "codex", "report", {
+                "thread": self.thread, "task_id": task["id"], "revision": 1,
+                "step_id": step, "status": status, "evidence": status,
+            })["ready"]
+        self.assertEqual(report("scan", "running"), [])
+        with self.assertRaisesRegex(ValueError, "Worker limit"):
+            report("tests", "running")
+        self.assertEqual(report("scan", "done"), ["tests"])
+        self.assertEqual(report("tests", "done"), ["fix"])
 
 
 if __name__ == "__main__":

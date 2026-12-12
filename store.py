@@ -28,6 +28,18 @@ CREATE TRIGGER IF NOT EXISTS notes_update AFTER UPDATE ON notes BEGIN
         VALUES ('delete', old.id, old.key, old.body);
     INSERT INTO note_search(rowid, key, body) VALUES (new.id, new.key, new.body);
 END;
+CREATE TABLE IF NOT EXISTS projects (
+    client TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    root TEXT NOT NULL,
+    PRIMARY KEY(client,thread)
+);
+CREATE TABLE IF NOT EXISTS profiles (
+    client TEXT NOT NULL,
+    root TEXT NOT NULL,
+    settings TEXT NOT NULL,
+    PRIMARY KEY(client,root)
+);
 CREATE TABLE IF NOT EXISTS routes (
     fingerprint TEXT PRIMARY KEY,
     complexity TEXT NOT NULL,
@@ -67,6 +79,11 @@ CREATE TABLE IF NOT EXISTS prompt_activity (
 );
 CREATE INDEX IF NOT EXISTS prompt_activity_turn ON prompt_activity(thread,client,turn);
 CREATE INDEX IF NOT EXISTS prompt_activity_task ON prompt_activity(task_id);
+CREATE TABLE IF NOT EXISTS skipped_triage (
+    event_id INTEGER PRIMARY KEY,
+    reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tasks_owner ON tasks(thread,client);
 CREATE TABLE IF NOT EXISTS model_usage (
     id INTEGER PRIMARY KEY,
     created REAL NOT NULL,
@@ -97,6 +114,13 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     success INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tool_calls_task ON tool_calls(task_id);
+CREATE TABLE IF NOT EXISTS unlinked_calls (
+    thread TEXT NOT NULL,
+    client TEXT NOT NULL,
+    name TEXT NOT NULL,
+    calls INTEGER NOT NULL,
+    PRIMARY KEY(thread,client,name)
+);
 CREATE TABLE IF NOT EXISTS task_reviews (
     id INTEGER PRIMARY KEY,
     task_id TEXT NOT NULL,
@@ -152,6 +176,31 @@ class Store:
             )
         return [dict(row) for row in rows]
 
+    def bind_project(self, client, thread, root):
+        with self.db:
+            self.db.execute(
+                """INSERT INTO projects VALUES (?,?,?) ON CONFLICT(client,thread)
+                   DO UPDATE SET root=excluded.root WHERE root<>excluded.root""",
+                (client, thread, root),
+            )
+
+    def profiles(self, client, thread):
+        row = self.db.execute("SELECT root FROM projects WHERE client=? AND thread=?",
+                              (client, thread)).fetchone()
+        root = row[0] if row else ""
+        settings = {key: json.loads(data) for key, data in self.db.execute(
+            "SELECT root,settings FROM profiles WHERE client=? AND root IN ('',?)", (client, root)
+        )}
+        return root, settings.get(""), settings.get(root) if root else None
+
+    def save_profile(self, client, root, settings):
+        with self.db:
+            if settings is None:
+                self.db.execute("DELETE FROM profiles WHERE client=? AND root=?", (client, root))
+            else:
+                self.db.execute("INSERT OR REPLACE INTO profiles VALUES (?,?,?)",
+                                (client, root, json.dumps(settings)))
+
     def cached_route(self, fingerprint):
         entry = self.db.execute(
             "SELECT complexity FROM routes WHERE fingerprint=? AND created>?",
@@ -174,6 +223,105 @@ class Store:
                VALUES (?,?,?,?,?,?,?,?)""",
             (time.time(), kind, client, detail, task_id, revision, step_id, agent_name),
         ).lastrowid
+
+    def usage_summary(self, thread, client, task_id=None):
+        scope = (thread, client)
+        clause = " AND task_id=?" if task_id else ""
+        params = (*scope, task_id) if task_id else scope
+        phases = {}
+        totals = {}
+
+        def add(group, usage):
+            for target in (group, totals):
+                target["records"] = target.get("records", 0) + 1
+                if not {"input_tokens", "output_tokens"} <= usage.keys():
+                    target["incomplete"] = target.get("incomplete", 0) + 1
+                for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+                    if key in usage:
+                        target[key] = target.get(key, 0) + usage[key]
+                target["known_tokens"] = target.get("input_tokens", 0) + target.get("output_tokens", 0)
+
+        for row in self.db.execute(
+            "SELECT phase,usage FROM model_usage WHERE thread=? AND client=?" + clause, params
+        ):
+            usage = json.loads(row["usage"])
+            add(phases.setdefault(row["phase"], {}), usage)
+        workers = {}
+        worker_tools = 0
+        for row in self.db.execute(
+            """SELECT usage FROM worker_usage JOIN tasks ON tasks.id=task_id
+               WHERE thread=? AND client=?""" + clause, params
+        ):
+            usage = json.loads(row["usage"])
+            add(workers, usage)
+            worker_tools += sum(tool["calls"] for tool in usage.get("tools", []))
+        steps = self.db.execute(
+            """SELECT count(*) FROM (SELECT DISTINCT task_id,activity.revision,step_id FROM activity
+               JOIN tasks ON tasks.id=task_id WHERE tasks.thread=? AND tasks.client=?
+               AND kind='step'""" + clause + ")", params
+        ).fetchone()[0]
+        skipped = dict(self.db.execute(
+            """SELECT reason,count(*) FROM skipped_triage JOIN prompt_activity USING(event_id)
+               WHERE thread=? AND client=?""" + clause + " GROUP BY reason", params
+        ))
+        calls = dict(self.db.execute(
+            """SELECT name,count(*) FROM tool_calls JOIN tasks ON tasks.id=task_id
+               WHERE thread=? AND client=?""" + clause + " GROUP BY name", params
+        ))
+        if not task_id:
+            for name, count in self.db.execute(
+                "SELECT name,calls FROM unlinked_calls WHERE thread=? AND client=?", scope
+            ):
+                calls[name] = calls.get(name, 0) + count
+
+        # A cached task may have no triage call of its own. Use the same thread baseline.
+        samples = []
+        for row in self.db.execute(
+            "SELECT usage FROM model_usage WHERE thread=? AND client=? AND phase='triage'", scope
+        ):
+            usage = json.loads(row[0])
+            if {"input_tokens", "output_tokens"} <= usage.keys():
+                samples.append(usage["input_tokens"] + usage["output_tokens"])
+        saved = 0
+        if skipped:
+            saved = round(sum(samples) * sum(skipped.values()) / len(samples)) if samples else None
+        return {"phases": phases, "workers": workers, "totals": totals,
+                "steps_without_usage": max(0, steps - workers.get("records", 0)),
+                "worker_tool_calls": worker_tools, "mcp_calls": calls,
+                "skipped_triage": skipped, "triage_samples": len(samples),
+                "estimated_tokens_saved": saved}
+
+    def model_budget(self, thread, client, limits):
+        remaining = {}
+        if "model_calls" in limits or "model_tokens" in limits:
+            calls = tokens = 0
+            unknown = False
+            for row in self.db.execute(
+                "SELECT usage FROM model_usage WHERE thread=? AND client=?", (thread, client)
+            ):
+                usage = json.loads(row[0])
+                calls += 1
+                unknown |= not {"input_tokens", "output_tokens"} <= usage.keys()
+                tokens += usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+            if "model_calls" in limits:
+                remaining["model_calls"] = max(0, limits["model_calls"] - calls)
+            if "model_tokens" in limits:
+                remaining["model_tokens"] = None if unknown else max(0, limits["model_tokens"] - tokens)
+        return remaining
+
+    def reserve_model(self, thread, client, limits, phase, turn, task_id):
+        # Serialize admission across hook and server without locking during inference.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            remaining = self.model_budget(thread, client, limits)
+            if not all(remaining.values()):
+                raise ValueError("Thread model budget exhausted or usage unknown. Continue locally.")
+            return self.record_model_usage(client, phase, "", thread, turn, task_id, 0, {})
+
+    def finish_model(self, row, model, duration, usage):
+        with self.db:
+            self.db.execute("UPDATE model_usage SET model=?,duration_ms=?,usage=? WHERE id=?",
+                            (model, duration, json.dumps(usage), row))
 
     def record_model_usage(self, client, phase, model, thread, turn, task_id, duration_ms, usage):
         with self.db:
@@ -199,11 +347,20 @@ class Store:
 
     def record_tool_call(self, name, task_id, success, thread, client, step_id=None):
         with self.db:
-            self.db.execute(
+            call = self.db.execute(
                 """INSERT INTO tool_calls (name,task_id,step_id,success)
                    VALUES (?, (SELECT id FROM tasks WHERE id=? AND thread=? AND client=?), ?, ?)""",
                 (name, task_id, thread, client, step_id, success),
             )
+
+            if thread and (not task_id or not self.db.execute(
+                "SELECT task_id FROM tool_calls WHERE id=?", (call.lastrowid,)
+            ).fetchone()[0]):
+                self.db.execute(
+                    """INSERT INTO unlinked_calls VALUES (?,?,?,1)
+                       ON CONFLICT(thread,client,name) DO UPDATE SET calls=calls+1""",
+                    (thread, client, name),
+                )
 
     def save_review(self, task, snapshot, evidence, result):
         with self.db:
@@ -289,7 +446,7 @@ class Store:
             ).fetchall()
         return task, prompts, calls
 
-    def set_prompt_gate(self, thread, turn, required, *, client, route):
+    def set_prompt_gate(self, thread, turn, required, *, client, route, skipped=None):
         with self.db:
             if required:
                 self.db.execute(
@@ -303,6 +460,13 @@ class Store:
                 self.db.execute("DELETE FROM prompt_gates WHERE thread=?", (thread,))
             event_id = self.record_activity("route", client, route)
             self.db.execute("INSERT INTO prompt_activity VALUES (?,?,?,?,NULL)", (event_id, thread, client, turn))
+            if skipped:
+                self.db.execute("INSERT INTO skipped_triage VALUES (?,?)", (event_id, skipped))
+
+    def release_budget_gate(self, thread, turn):
+        with self.db:
+            self.db.execute("DELETE FROM prompt_gates WHERE thread=? AND turn=? AND task_id IS NULL",
+                            (thread, turn))
 
     def unlock_prompt(self, thread, turn, task_id):
         if turn:
@@ -394,7 +558,7 @@ class Store:
                 task["generation"] += 1
             return task
 
-    def report(self, thread, client, task_id, revision, step_id, status, evidence, tests=(), agent_name=None, usage=None):
+    def report(self, thread, client, task_id, revision, step_id, status, evidence, tests=(), agent_name=None, usage=None, parallel=4):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             task = self.get_task(thread, client, task_id)
@@ -409,7 +573,24 @@ class Store:
             agent_name = agent_name or previous.get("agent_name")
             if agent_name:
                 update["agent_name"] = agent_name
-            usage = usage if usage is not None else previous.get("usage")
+            if status == "running" and previous.get("status") != "running" and sum(
+                report["status"] == "running" for report in reports.values()
+            ) >= parallel:
+                raise ValueError("Worker limit reached. Wait for a running step.")
+            if usage is not None:
+                old = previous.get("usage", {})
+                usage = {**old, **usage}
+                if any(usage[key] < old[key] for key in old if key != "tools"):
+                    raise ValueError("Cumulative token counts cannot decrease")
+                if "input_tokens" in usage and usage.get("cached_input_tokens", 0) > usage["input_tokens"]:
+                    raise ValueError("Cached tokens cannot exceed input tokens")
+                tools = {item["name"]: item["calls"] for item in usage.get("tools", [])}
+                if len(tools) != len(usage.get("tools", [])) or any(
+                    tools.get(item["name"], -1) < item["calls"] for item in old.get("tools", [])
+                ):
+                    raise ValueError("Supply unique cumulative tool counts without decreases")
+            else:
+                usage = previous.get("usage")
             if usage is not None:
                 update["usage"] = usage
             merged = self.merge_tests(task, tests)
