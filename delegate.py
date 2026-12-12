@@ -643,24 +643,58 @@ def clipped(text, length):
     return text[:half] + "\n…\n" + text[-half:]
 
 
-def route_prompt(store, config, client, thread, turn, root, prompt):
-    if re.fullmatch(r"(?:hi|hello|thanks|thank you|ok(?:ay)?|yes|no|continue|keep going|"
-                    r"status(?: update)?|what['’]s the status|any updates?)[.!?]?", prompt, re.IGNORECASE) or re.fullmatch(
-        r"fix (?:a|the) typo in [\w./-]+[.!]?", prompt, re.IGNORECASE
-    ):
-        return {"complexity": "direct", "hypothesis": ""}, "local"
+def clear_question(text):
+    """Only short, single-intent questions can bypass a delegated edit gate."""
+    if len(text) > 160 or not re.fullmatch(r"[\w '’./-]+[?!]?", text):
+        return False
+    if re.fullmatch(r"[A-Z_][A-Z_0-9]*\?", text):
+        return True
+    # Periods within filenames are fine. A second instruction needs classification.
+    if re.search(r"\.\s|\b(?:then|also|plus|and|but|please|can you|could you)\b", text, re.I):
+        return False
+    return bool(re.match(
+        r"^(?:what (?:is|are|does|did|do|was|were)|how (?:do|does|did)|"
+        r"did you|have you|explain) +\S", text, re.I
+    ))
 
-    # Skip classification for explicit, bounded work orders. Leave ambiguous requests to triage.
+
+def local_route(prompt):
+    if re.fullmatch(
+        r"(?:hi|hello|thanks|thank you|ok(?:ay)?|yes|no|continue|keep going|go ahead|"
+        r"yes,? (?:please|do it|go ahead)|how about now|status(?: update)?|what['’]s the status|"
+        r"any updates?|fix (?:a|the) typo in [\w./-]+)[.!?]?", prompt, re.I
+    ):
+        return {"complexity": "direct", "hypothesis": ""}
+
     workers = r"(?:sub-?)?(?:agents?|workers?)"
     if re.search(
         r"\b(?:do not|don['’]t|never|without) (?:delegat(?:e|ing)|"
         rf"(?:us(?:e|ing)|spawn(?:ing)?) (?:any )?{workers})\b|\bno (?:delegation|{workers})\b",
         prompt, re.I,
     ):
-        return {"complexity": "direct", "hypothesis": "", "opt_out": True}, "local"
-    if re.match(r"^(?:please )?(?:implement|refactor|benchmark|optimise|optimize|debug|audit)\s+\S", prompt, re.I):
-        tier = "complex" if re.search(r"\b(?:cross-module|migration|codebase|security|architecture)\b", prompt, re.I) else "focused"
-        return {"complexity": tier, "hypothesis": ""}, "local"
+        return {"complexity": "direct", "hypothesis": "", "opt_out": True}
+
+    # Strip only an initial request wrapper, never a verb embedded in a question.
+    request = re.match(r"^(?:can|could|would) you +", prompt, re.I)
+    body = prompt[request.end():] if request else prompt
+    text = re.sub(r"^please +", "", body, count=1, flags=re.I)
+    if clear_question(text):
+        return {"complexity": "direct", "hypothesis": ""}
+    # A benchmark question can mean a single local command or a new investigation.
+    if request and re.match(r"^benchmark\b", text, re.I):
+        return None
+    if re.match(r"^(?:implement|refactor|benchmark|optimise|optimize|debug|audit)\s+\S", text, re.I):
+        if request and re.search(r"[\r\n]|[?!].+|\.\s", text):
+            return None
+        tier = "complex" if re.search(r"\b(?:cross-module|migration|codebase|security|architecture)\b", text, re.I) else "focused"
+        return {"complexity": tier, "hypothesis": ""}
+    return None
+
+
+def route_prompt(store, config, client, thread, turn, root, prompt):
+    routing = local_route(prompt)
+    if routing:
+        return routing, "local"
 
     triage = config[client].get("triage", {})
     fingerprint = hashlib.sha256(json.dumps([thread, root, triage, prompt], sort_keys=True).encode()).hexdigest()

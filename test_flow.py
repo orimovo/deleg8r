@@ -281,6 +281,39 @@ class RoutingTests(unittest.TestCase):
                 self.assertIn("route direct", self.hook("Refactor this but " + opt_out))
             ask.assert_not_called()
 
+    def test_clear_intents_skip_models_and_preserve_dispatch_gates(self):
+        routes = {
+            "direct": ("Yes, please!", "How about now?", "BUILD_ID?", "What does route_prompt do?",
+                       "Have you tested it?", "Please explain the parser.",
+                       "Can you explain how to implement the parser?", "Could you debug this without delegating?"),
+            "focused": ("Could you please refactor the parser?", "Would you debug the cache?"),
+            "complex": ("Can you audit this codebase?", "Could you implement the storage migration?"),
+        }
+        with patch("delegate.ask", side_effect=AssertionError("unexpected classification")):
+            for tier, prompts in routes.items():
+                for prompt in prompts:
+                    with self.subTest(prompt=prompt):
+                        self.assertIn("route " + tier, self.hook(prompt, prompt))
+                        self.assertEqual(self.store.edit_requires_plan(self.thread, prompt), tier != "direct")
+        summary = self.store.usage_summary(self.thread, "codex")
+        self.assertEqual(summary["skipped_triage"], {"local": sum(map(len, routes.values()))})
+        self.assertEqual(summary["totals"], {})
+
+    def test_mixed_and_ambiguous_prompts_keep_model_triage(self):
+        prompts = (
+            "What does this do? Fix it.", "What does it do and can you patch it?",
+            "Explain the parser then implement it", "Explain this. Update it.",
+            "Did you run tests?\nDeploy the new build", "Could you benchmark this?",
+            "Would you refactor this? Also change storage.", "Can you debug this\nand audit security?",
+            "What is " + "x" * 160, "How should the migration work?",
+        )
+        with patch("delegate.ask", side_effect=self.classify) as ask:
+            for n, prompt in enumerate(prompts, 1):
+                with self.subTest(prompt=prompt):
+                    self.assertIn("route focused", self.hook(prompt, str(n)))
+                    self.assertTrue(self.store.edit_requires_plan(self.thread, str(n)))
+                    self.assertEqual(ask.call_count, n)
+
     def test_empty_plan_handoff_and_blocked_dispatch(self):
         self.hook("Debug storage")
         response = dict(goal="Check storage", steps=[], retired_checks=[],

@@ -202,7 +202,7 @@ Report `running` with the actual worker name on dispatch. A step can only finish
 
 | Existing action | Bundled data |
 |---|---|
-| Prompt routing | Greetings, acknowledgements, short status and continuation messages, and typo-only prompts take the local fast path. Explicit work orders starting with implement, refactor, benchmark, optimise, optimize, debug or audit also skip model triage. Explicit delegation opt-outs like ‘do not delegate’ stay direct. Identical trimmed prompts reuse a one-hour cache scoped to the thread, root and triage settings. Triage receives at most 2,000 characters with a truncation flag. A delegated route includes a one-line hypothesis or a question for a scout. |
+| Prompt routing | Greetings, acknowledgements, short status and continuation messages, and typo-only prompts take the local fast path. Short single questions, confirmations and clear requests like “Could you refactor the parser?” can also route locally. Mixed questions and standalone benchmark questions still use model triage. Explicit work orders starting with implement, refactor, benchmark, optimise, optimize, debug or audit also skip model triage. Explicit delegation opt-outs like ‘do not delegate’ stay direct. Identical trimmed prompts reuse a one-hour cache scoped to the thread, root and triage settings. Triage receives at most 2,000 characters with a truncation flag. A delegated route includes a one-line hypothesis or a question for a scout. |
 | `plan` or `revise` | The host brings the hypothesis and sourced findings from read-only investigation. Keep the request within 6,000 characters and supply a memory_query for targeted notes. The selected planner returns work assignments and a small matrix together. A matrix row names a scenario and expected result, whether it is required, and the finding it covers when relevant. |
 | `report` | A worker's progress can include results with matrix IDs, a code snapshot, an outcome, command or manual-check evidence, and an optional baseline. One result can cover several rows when the same evidence establishes the same outcome for each. |
 | `review` | The host bundles final integration evidence and any final test results. The server checks finished steps and current passing results for all required rows locally. It asks the selected model for additional review on complex tasks after those checks pass. |
@@ -212,6 +212,12 @@ The native host dispatches workers and relays progress. The configured edit hook
 Pass the turn identifier from the hook context when planning or revising. Keep durable decisions and constraints in `remember` and fetch targeted notes with `recall`. The MCP stores compact records in SQLite. Use a fresh database to clear state between experiments.
 
 When requirements change, revise the plan. Existing matrix rows carry forward unless superseded. An unchanged row keeps its last result, but final review requires a matching snapshot. Use an identifier for the code actually tested, including uncommitted content. The MCP records the host's test evidence and snapshot claims. Run tests through the native host or CI and include actual output or an artifact reference. Missing, failed, skipped and stale required checks leave the task unverified.
+
+## Compare triage usage
+
+Run `python3 benchmark_triage.py prompts.json` on both revisions with the same JSON array of strings and model settings. Copy the script into the older checkout if needed. The benchmark uses a temporary store and calls the configured Codex CLI for prompts that need classification. It never executes the requested tasks. Use only approved prompts. Live calls consume tokens.
+
+Compare the numbered routes before checking totals. The final line reports input plus output tokens, including cached input once. Provider caching and classifications can vary between runs. The benchmark excludes downstream planning, work and review. To exercise local routing without provider calls, run `python3 -m unittest test_flow.RoutingTests`.
 
 ## Verify locally
 
