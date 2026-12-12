@@ -60,6 +60,20 @@ CREATE TABLE IF NOT EXISTS tasks (
     plan TEXT NOT NULL,
     reports TEXT NOT NULL
 );
+-- A chat can switch projects. Never infer a legacy task's root from today's binding.
+CREATE TABLE IF NOT EXISTS task_projects (
+    task_id TEXT PRIMARY KEY,
+    root TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS capture_task_project AFTER INSERT ON tasks BEGIN
+    INSERT INTO task_projects SELECT new.id,root FROM projects
+    WHERE client=new.client AND thread=new.thread AND root<>'';
+END;
+CREATE TRIGGER IF NOT EXISTS invalidate_task_project AFTER UPDATE OF reports,revision ON tasks BEGIN
+    DELETE FROM task_projects WHERE task_id=new.id AND NOT EXISTS (
+        SELECT 1 FROM projects WHERE client=new.client AND thread=new.thread AND root=task_projects.root
+    );
+END;
 CREATE TABLE IF NOT EXISTS verification (
     task_id TEXT PRIMARY KEY,
     results TEXT NOT NULL
@@ -291,6 +305,39 @@ class Store:
                 (thread, limit),
             )
         return [dict(row) for row in rows]
+
+    def prior_evidence(self, task, query):
+        """Rank completed reports by distinct keyword hits, preferring recent tasks on ties."""
+        terms = set(re.findall(r"[^\W_]+", query.casefold())[:12])
+        if not terms:
+            return []
+        rows = self.db.execute(
+            """SELECT t.id,t.revision,t.reports FROM tasks t
+               JOIN projects p USING(thread,client)
+               JOIN task_projects source ON source.task_id=t.id AND source.root=p.root
+               JOIN task_projects target ON target.task_id=? AND target.root=p.root
+               WHERE t.thread=? AND t.client=? AND t.id<>target.task_id AND t.reports<>'{}'
+               ORDER BY t.rowid DESC LIMIT 64""",
+            (task["id"], task["thread"], task["client"]),
+        )
+        matches = []
+        for row in rows:
+            for step, report in json.loads(row["reports"]).items():
+                if report["status"] != "done":
+                    continue
+                text = report["evidence"]
+                hits = [word for word in re.finditer(r"[^\W_]+", text) if word[0].casefold() in terms]
+                if not hits:
+                    continue
+                focus = max(hits[0].start() - 60, hits[0].end() - 240)
+                start = max(0, min(focus, len(text) - 240))
+                score = len({word[0].casefold() for word in hits})
+                matches.append((score, {
+                    "task_id": row["id"], "revision": row["revision"], "step_id": step,
+                    "evidence": text[start:start + 240],
+                }))
+        matches.sort(key=lambda item: item[0], reverse=True)
+        return [item for _, item in matches[:2]]
 
     def upgrade_clients(self, client=None):
         """Upgrade existing overrides, initializing only a client actually in use."""
@@ -674,6 +721,17 @@ class Store:
             self.record_activity("plan", client, tier, task_id=task_id, revision=1)
         return self.get_task(thread, client, task_id)
 
+    def reuse_plan(self, previous, turn):
+        thread, client, task_id = previous["thread"], previous["client"], previous["id"]
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            task = self.get_task(thread, client, task_id)
+            if task["generation"] != previous["generation"]:
+                raise ValueError("Progress changed during replanning. Fetch status and retry.")
+            self.bind_prompt_task(thread, turn, task_id)
+            self.link_prompt(thread, client, turn, task_id, None)
+            return task
+
     def revise(self, previous, tier, plan, turn=None, model_call=None):
         with self.db:
             changed = self.db.execute(
@@ -726,7 +784,7 @@ class Store:
                 task["generation"] += 1
             return task
 
-    def report(self, thread, client, task_id, revision, step_id, status, evidence, tests=(), agent_name=None, usage=None, parallel=4):
+    def report(self, thread, client, task_id, revision, step_id, status, evidence, tests=(), agent_name=None, usage=None, parallel=4, *, usage_only=False):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             task = self.get_task(thread, client, task_id)
@@ -738,6 +796,14 @@ class Store:
             reports = task["reports"]
             update = {"status": status, "evidence": evidence}
             previous = reports.get(step_id, {})
+            if usage_only:
+                if status != "running" or previous.get("status") != "running":
+                    raise ValueError("Usage measurement requires a running step")
+                if not agent_name or agent_name != previous.get("agent_name"):
+                    raise ValueError("Worker identity does not match the running step")
+                if tests or evidence or not usage:
+                    raise ValueError("Measurement accepts only usage counters")
+                update = previous.copy()
             if task["plan"].get("requires_dispatch"):
                 if not previous and step_id not in ready_steps(task, parallel):
                     raise ValueError("Dispatch only a ready step")

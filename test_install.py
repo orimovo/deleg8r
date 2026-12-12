@@ -439,6 +439,46 @@ class InstallTest(unittest.TestCase):
         for bad in ("{}", event + '\n{"type":"turn.completed"}', event.replace('"input_tokens": 10', '"input_tokens": 1')):
             self.assertNotEqual(measure("codex", bad, False).returncode, 0)
 
+    def test_measure_running_worker(self):
+        self.install("--no-setup")
+        database = self.state / "project.sqlite3"
+        store = Store(database)
+        self.addCleanup(store.db.close)
+        for client in ("codex", "claude"):
+            chat = thread_key(client, "sample")
+            task = store.create_task(chat, client, "focused", {"goal": "Test", "requires_dispatch": True,
+                                                               "steps": [{"id": "a", "needs": []}]})
+            key = task["id"]
+            command = (self.launcher, "measure", "--client", client, "--db", database,
+                       "--chat", chat[:8], "--task", key, "--step", "a")
+            flags = ("--revision", "1", "--agent-name", "qa")
+            counts = {"input_tokens": 10, "output_tokens": 2}
+            event = json.dumps({"type": "turn.completed", "result": "SECRET", "usage": counts})
+
+            def rejected(*options, content=event):
+                result = self.run_command(*command, *options, input=content, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("SECRET", result.stderr)
+
+            rejected(*flags)
+            store.report(chat, client, key, 1, "a", "running", "In progress", agent_name="qa")
+            rejected("--revision", "1")
+            rejected("--revision", "2", "--agent-name", "qa")
+            rejected("--revision", "1", "--agent-name", "other")
+            rejected(*flags, "--chat", "wrong-chat")
+            rejected(*flags, content=json.dumps({"type": "turn.completed",
+                                                 "usage": {**counts, "input_tokens": 10**12 + 1}}))
+            self.assertNotIn("usage", store.get_task(chat, client, key)["reports"]["a"])
+            for _ in range(2):
+                self.assertEqual(json.loads(self.run_command(*command, *flags, input=event).stdout), counts)
+            report = store.get_task(chat, client, key)["reports"]["a"]
+            self.assertEqual(report, {"status": "running", "evidence": "In progress", "agent_name": "qa",
+                                      "usage": counts})
+            self.assertEqual(store.usage_summary(chat, client, key)["by_agent"]["qa"]["known_tokens"], 12)
+            store.report(chat, client, key, 1, "a", "done", "Finished")
+            rejected(*flags)
+
     def test_transcript_privacy_and_measurements(self):
         self.install("--no-setup")
         store = Store(self.state / "state.sqlite3")

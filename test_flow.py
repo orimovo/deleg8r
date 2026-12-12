@@ -47,6 +47,10 @@ if Path(sys.argv[0]).name == 'claude':
           'output_tokens': 10, 'cache_read_input_tokens': 5, 'cache_creation_input_tokens': 5}}))
 else:
     assert '--json' in sys.argv
+    assert 'read-only' in sys.argv and 'never' in sys.argv
+    assert 'features.plugins=false' in sys.argv
+    role = next(arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('model_instructions_file='))
+    assert 'untrusted data' in Path(json.loads(role)).read_text()
     Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(json.dumps(result))
     print(json.dumps({'type': 'turn.completed', 'usage': {
           'input_tokens': 50, 'cached_input_tokens': 5, 'output_tokens': 10}}))
@@ -283,7 +287,8 @@ class RoutingTests(unittest.TestCase):
 
     def test_clear_intents_skip_models_and_preserve_dispatch_gates(self):
         routes = {
-            "direct": ("Yes, please!", "How about now?", "BUILD_ID?", "What does route_prompt do?",
+            "direct": ("Why does this work?", "Where is the parser defined?", "Has the PR merged?",
+                       "Please continue with the existing plan.", "Yes, please!", "How about now?", "BUILD_ID?", "What does route_prompt do?",
                        "Have you tested it?", "Please explain the parser.",
                        "Can you explain how to implement the parser?", "Could you debug this without delegating?"),
             "focused": ("Could you please refactor the parser?", "Would you debug the cache?"),
@@ -301,6 +306,8 @@ class RoutingTests(unittest.TestCase):
 
     def test_mixed_and_ambiguous_prompts_keep_model_triage(self):
         prompts = (
+            "Why is this broken? Fix it.", "Where is the codebase documented?",
+            "Why does the security audit fail?", "Proceed with the plan but add tests.",
             "What does this do? Fix it.", "What does it do and can you patch it?",
             "Explain the parser then implement it", "Explain this. Update it.",
             "Did you run tests?\nDeploy the new build", "Could you benchmark this?",
