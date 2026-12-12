@@ -22,7 +22,7 @@ from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
-from delegate import TOOLS, TRIAGE, hook_configuration
+from delegate import TOOLS, TRIAGE, hook_configuration, project_root, thread_key
 from models import ROUTE, ask, model_settings, worker_tokens
 from store import Store
 
@@ -1238,6 +1238,59 @@ def monitor(path, tail, once, plain=False, task_id=None, classic=False):
             pass
 
 
+SESSION_VARS = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID"}
+
+
+def active_sessions(client):
+    return {(name, thread_key(name, os.environ[var])) for name, var in SESSION_VARS.items()
+            if (not client or name == client) and os.environ.get(var)}
+
+
+def chat_rows(store, client):
+    sessions = active_sessions(client)
+    return [dict(row, current=(row["client"], row["thread"]) in sessions)
+            for row in store.chat_index() if not client or row["client"] == client]
+
+
+def show_chats(rows, output):
+    print("  CLIENT  LAST ACTIVE       PROMPTS TASKS  CHAT KEY                          PROJECT", file=output)
+    for row in rows:
+        stamp = datetime.fromtimestamp(row["updated"]).strftime("%Y-%m-%d %H:%M") if row["updated"] else "unknown"
+        print(f"{'*' if row['current'] else ' '} {row['client']:7} {stamp:16} {row['prompts']:7} "
+              f"{row['tasks']:5}  {terminal_text(row['thread']):32}  {terminal_text(row['root'])}", file=output)
+    if not rows:
+        print("No matching chats.", file=output)
+
+
+def resolve_chat(store, key, client):
+    # Native session IDs are already unique. Never substitute a different project chat.
+    sessions = active_sessions(client)
+    if not key and len(sessions) == 1:
+        return next(iter(sessions))
+    if key and re.fullmatch("[a-f0-9]{32}", key) and client:
+        return client, key
+    rows = chat_rows(store, client)
+    if key:
+        exact = [row for row in rows if row["thread"] == key]
+        if len(exact) > 1 and not client:
+            # Preserve the original default for explicit legacy keys shared by both clients.
+            return "codex", key
+        rows = exact or [row for row in rows if len(key) >= 4 and row["thread"].startswith(key)]
+        if not rows and not re.fullmatch("[a-f0-9]{1,31}", key):
+            # Older MCP clients can supply arbitrary full keys, including new empty chats.
+            return client or "codex", key
+    elif sessions:
+        rows = [row for row in rows if row["current"]]
+    else:
+        root = project_root(os.getcwd())
+        rows = [row for row in rows if root and row["root"] == root]
+    if len(rows) != 1:
+        if rows:
+            show_chats(rows, sys.stderr)
+        raise ValueError("No unique chat. Run deleg8r chats and pass --chat KEY or a unique prefix.")
+    return rows[0]["client"], rows[0]["thread"]
+
+
 def transcript(store, thread, client, for_llm=False, limit=100):
     """Share only fixed vocabulary, anonymous task links and numeric counters."""
     scope = (thread, client)
@@ -1323,9 +1376,16 @@ def main():
     trace = commands.add_parser("transcript", help="Inspect local metadata or generate an LLM optimization brief")
     trace.add_argument("--for-llm", action="store_true", help="Emit a compact prompt and aggregate counters only")
     trace.add_argument("--limit", type=int, default=100, help="Recent events to include (1-1000)")
-    for command in (usage, trace):
-        command.add_argument("--chat", default=os.environ.get("DELEG8R_CHAT"))
-        command.add_argument("--client", choices=("codex", "claude"), default="codex")
+    dashboard = commands.add_parser("dashboard", help="Open Timeline, Stats and Graph for a chat")
+    chats = commands.add_parser("chats", aliases=["index"], help="Find chats by project or key")
+    chats.add_argument("search", nargs="?", default="")
+    chats.add_argument("--here", action="store_true", help="Only chats for this project")
+    chats.add_argument("--json", action="store_true", help="Print machine-readable chat metadata")
+    chat = commands.add_parser("chat", help="Print the current chat key")
+    for command in (usage, trace, dashboard, chat, chats):
+        if command is not chats:
+            command.add_argument("--chat", default=os.environ.get("DELEG8R_CHAT"), help="Chat key or unique prefix")
+        command.add_argument("--client", choices=tuple(SESSION_VARS))
         command.add_argument("--db", type=Path, help="Use a project-specific delegation database")
     usage.add_argument("--task", help="Limit measurement to one task in this chat")
     statistics = commands.add_parser("stats", help="Show terminal charts of delegation activity")
@@ -1340,10 +1400,6 @@ def main():
     export = commands.add_parser("export", help="Export one task and its reviews as JSON")
     export.add_argument("task_id", help="Task ID from the monitor or MCP status")
     export.add_argument("--db", type=Path, help="Use a project-specific delegation database")
-    dashboard = commands.add_parser("dashboard", help="Open Timeline, Stats and Graph for a chat")
-    dashboard.add_argument("--chat", default=os.environ.get("DELEG8R_CHAT"),
-                           help="Chat memory key from the hook context (or DELEG8R_CHAT)")
-    dashboard.add_argument("--db", type=Path, help="Use a project-specific delegation database")
     configuration = commands.add_parser("setup", help="Alias for hook")
     configuration.add_argument("--client", choices=("auto", "claude", "codex"), default="auto")
     hook = commands.add_parser("hook", help="Connect Claude Code, Codex, or both")
@@ -1393,14 +1449,36 @@ def main():
         os.execve("/bin/sh", ["sh", str(release / "install.sh"), "--update", "--no-setup"], env)
     elif args.action == "measure":
         print(json.dumps(worker_tokens(args.client, sys.stdin)))
-    elif args.action in ("usage", "transcript"):
-        if not args.chat:
-            parser.error(f"{args.action} requires --chat CHAT_KEY or DELEG8R_CHAT")
+    elif args.action in ("usage", "transcript", "dashboard", "chat", "chats", "index"):
         database = args.db.expanduser() if args.db else root / "state.sqlite3"
         if not database.is_file():
             parser.error("No delegation database at that path")
         store = Store(database)
         with contextlib.closing(store.db), store.db:
+            if args.action in ("chats", "index"):
+                root_filter = project_root(os.getcwd()) if args.here else None
+                query = args.search.casefold()
+                rows = [row for row in chat_rows(store, args.client)
+                        if (not args.here or (root_filter and row["root"] == root_filter))
+                        and any(query in row[field].casefold() for field in ("root", "thread", "client"))]
+                if args.json:
+                    print(json.dumps(rows))
+                else:
+                    show_chats(rows, sys.stdout)
+                return
+            args.client, args.chat = resolve_chat(store, args.chat, args.client)
+            if args.action == "chat":
+                print(args.chat)
+                return
+            if args.action == "dashboard":
+                if len({row["client"] for row in store.chat_index() if row["thread"] == args.chat}) > 1:
+                    raise ValueError("Shared key across clients. Use usage --client for isolated results.")
+                try:
+                    app = textual_graph(store, thread=args.chat, path=database)
+                except ImportError as error:
+                    raise ValueError("Install the dashboard dependency with pip install textual") from error
+                app.run()
+                return
             store.db.execute("BEGIN")
             if args.action == "transcript":
                 if not 1 <= args.limit <= 1000:
@@ -1420,17 +1498,6 @@ def main():
             stats(database, args.plain)
         else:
             monitor(database, args.tail, args.once, args.plain, args.task, args.classic)
-    elif args.action == "dashboard":
-        if not args.chat:
-            parser.error("dashboard requires --chat CHAT_KEY or DELEG8R_CHAT")
-        database = args.db.expanduser() if args.db else root / "state.sqlite3"
-        store = Store(database)
-        with contextlib.closing(store.db):
-            try:
-                app = textual_graph(store, thread=args.chat, path=database)
-            except ImportError as error:
-                raise ValueError("Install the dashboard dependency with pip install textual") from error
-            app.run()
     elif args.action == "export":
         database = args.db.expanduser() if args.db else root / "state.sqlite3"
         store = Store(database)
@@ -1447,6 +1514,8 @@ def main():
     else:
         command = [sys.executable, str(release / "delegate.py"), args.action,
                    "--client", args.client, "--db", str(root / "state.sqlite3")]
+        if args.action == "serve":
+            command.extend(["--install-root", str(root)])
         models = root / "models.json"
         if models.is_file():
             command.extend(["--models", str(models)])

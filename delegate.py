@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -14,8 +15,12 @@ import uuid
 from itertools import islice
 from pathlib import Path, PurePosixPath
 
-from models import FINDING, PLAN, ROUTE, TEST_RESULT, PlanSizeError, array, ask, choice, integer, object_schema, string, validate
-from store import PROFILE_VERSION, Store, project_file, project_sample, ready_steps
+if __package__:
+    from .models import FINDING, PLAN, ROUTE, TEST_RESULT, PlanSizeError, array, ask, choice, integer, object_schema, string, validate
+    from .store import PROFILE_VERSION, Store, project_file, project_sample, ready_steps
+else:
+    from models import FINDING, PLAN, ROUTE, TEST_RESULT, PlanSizeError, array, ask, choice, integer, object_schema, string, validate
+    from store import PROFILE_VERSION, Store, project_file, project_sample, ready_steps
 
 
 TRIAGE = """Classify this coding-tool user message. direct: small/local fix, single question,
@@ -754,7 +759,7 @@ def dispatch(store, config, client, method, params):
     if method == "initialize":
         offered = params.get("protocolVersion")
         return {"protocolVersion": offered if offered in PROTOCOLS else PROTOCOLS[0],
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "task-delegation", "version": "0.1.0"}}
+                "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "task-delegation", "version": "0.1.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":
@@ -819,14 +824,72 @@ def respond(store, config, client, raw):
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
-def serve(store, config, client):
+def unload_release(name):
+    for module in tuple(sys.modules):
+        if module == name or module.startswith(name + "."):
+            del sys.modules[module]
+
+
+def load_release(release, root, db):
+    # Package-relative imports keep the candidate's models and store isolated.
+    name = "_deleg8r_" + uuid.uuid4().hex
+    spec = importlib.util.spec_from_file_location(name, release / "delegate.py",
+                                                 submodule_search_locations=[str(release)])
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+        models = root / "models.json"
+        if not models.is_file():
+            models = release / "models.json"
+        config = json.loads(models.read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or not callable(module.respond):
+            raise ValueError("Invalid release")
+        return module, config, module.Store(db)
+    except Exception:
+        unload_release(name)
+        raise
+
+
+def serve(store, config, client, root=None, db=None):
+    release = Path(__file__).resolve().parent
+    pointer = root / "current" if root else None
+    generation = None
+    handler = respond
+    loaded = None
+    initialized = False
     while raw := sys.stdin.buffer.readline(MAX_MESSAGE + 1):
         if len(raw) > MAX_MESSAGE:
             while raw and not raw.endswith(b"\n"):
                 raw = sys.stdin.buffer.readline(MAX_MESSAGE + 1)
             response = rpc_error(None, -32600, "Message too large")
         else:
-            response = respond(store, config, client, raw)
+            # Keep the original buffered stdin owner. Switch only between complete frames.
+            if pointer is not None:
+                try:
+                    # The installer replaces the symlink even on a same-version update.
+                    info = pointer.lstat()
+                    stamp = (info.st_ino, info.st_ctime_ns)
+                    if stamp != generation:
+                        target = Path(os.readlink(pointer))
+                        if (target.parent != root / "releases" or not re.fullmatch("[0-9a-f]{40}", target.name)
+                                or target.resolve(strict=True) != target):
+                            raise ValueError("Unexpected release target")
+                        if generation is not None or target != release:
+                            candidate, settings, connection = load_release(target, root, db)
+                            store.db.close()
+                            if loaded:
+                                unload_release(loaded)
+                            loaded = candidate.__name__
+                            handler, config, store = candidate.respond, settings, connection
+                            if initialized:
+                                print(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}), flush=True)
+                        generation = stamp
+                except Exception as error:
+                    print(f"Deleg8r reload failed ({type(error).__name__}). Keeping active release.", file=sys.stderr)
+            response = handler(store, config, client, raw)
+            if response and "serverInfo" in response.get("result", {}):
+                initialized = True
         if response is not None:
             print(json.dumps(response, ensure_ascii=False), flush=True)
 
@@ -868,6 +931,7 @@ def main():
     parser.add_argument("action", choices=("serve", "hook", "pre-tool", "config"))
     parser.add_argument("--client", required=True, choices=("claude", "codex"))
     parser.add_argument("--db", required=True, type=Path)
+    parser.add_argument("--install-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--models", type=Path, default=Path(__file__).with_name("models.json"))
     options = parser.parse_args()
     os.umask(0o077)
@@ -892,7 +956,7 @@ def main():
                 )
                 print(json.dumps(result))
         else:
-            serve(Store(db), config, options.client)
+            serve(Store(db), config, options.client, options.install_root, db)
     except (OSError, ValueError, sqlite3.Error) as error:
         if is_hook:
             print("Task delegation hook unavailable", file=sys.stderr)
