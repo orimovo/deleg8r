@@ -92,6 +92,12 @@ Merge the two snippets for each client into the project files named in the outpu
 
 Default model names, effort and deadlines are in [models.json](models.json). For manual setup, generate both snippets with `--models /absolute/path/models.json` to use an override. The adapter reuses the signed-in CLI. A triage timeout leaves the host free to choose its route. Claude gets a configured output-token ceiling. Codex triage uses short input, low effort, a small structured response and a deadline.
 
+## Model calls and path validation
+
+The MCP runs locally. Uncached model triage can send up to 2,000 characters of the prompt through the registered client's CLI. Planning and revision can send task details, findings, project hints, recalled notes and prior work. Complex review can also send evidence. Check that the model destination is approved for the data involved. Hook trust alone does not establish this.
+
+Include known repository-relative files or directories in findings when permitted. For example, use `src/parser.py` or `tests`. Generated steps cannot use globs, line numbers, absolute paths or trailing slashes. Only reads can use `[]` or `.` for the whole repository. If a step has an invalid scope, planning or revision tries once more when the model budget allows. Both calls count towards usage. A failed retry leaves any existing revision intact.
+
 ## Automatic client and project setup
 
 After registration, the first prompt initializes the active Claude Code or Codex profile locally. The hook reads the registered client's model tiers and limits. It defaults to two simultaneous workers unless you set a client or model-file limit. Setup uses no model calls, runs no project commands and does not require the agent to call a tool. Native agents still control dispatch and permissions.
