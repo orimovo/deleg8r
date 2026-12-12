@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from delegate import apply_plan_rules, call_tool, dispatch, portable_profile, prompt_hook, thread_key
+from models import PLAN, validate
 from store import Store
 
 
@@ -415,6 +416,52 @@ class RoutingTests(unittest.TestCase):
         mixed = dict(step, paths=["tests/a.py", "src/a.py"])
         plan = apply_plan_rules({"steps": [mixed]}, "focused")
         self.assertEqual(plan["steps"][0]["role"], "implementer")
+
+    def test_oversized_plan_retry(self):
+        self.config["codex"].update(focused={"seconds": 60}, complex={"seconds": 60})
+        args = dict(thread=self.thread, request="Update three projects", tier="focused",
+                    hypothesis="Missing coverage", findings=[dict(source="tests", observation="Gap")])
+
+        def response(count):
+            steps = [dict(id=f"edit-{i}", brief="Cover", mode="write", paths=[f"project-{i}"],
+                          needs=[], done_when="Covered") for i in range(count)]
+            return dict(goal="Cover all projects", retired_checks=[], steps=steps,
+                        test_matrix=[dict(id="run", scenario="Test", expected="Pass", required="yes", finding="")])
+
+        with patch("delegate.ask", return_value=response(1)):
+            task = call_tool(self.store, self.config, "codex", "plan", args)
+        revision = dict(thread=self.thread, task_id=task["task_id"], revision=1, request=args["request"])
+        with patch("delegate.ask", side_effect=[response(3), response(2)]) as ask:
+            result = call_tool(self.store, self.config, "codex", "revise", revision)
+            self.assertEqual((result["revision"], result["tier"], len(result["plan"]["steps"])), (2, "focused", 2))
+            self.assertEqual(ask.call_count, 2)
+            self.assertIn("at most 2 steps", ask.call_args.args[3])
+
+        revision["revision"] = 2
+        with patch("delegate.ask", return_value=response(3)) as ask:
+            with self.assertRaisesRegex(ValueError, "focused plan has too many steps"):
+                call_tool(self.store, self.config, "codex", "revise", revision)
+            self.assertEqual(ask.call_count, 2)
+            self.assertEqual(call_tool(self.store, self.config, "codex", "status",
+                                       dict(thread=self.thread, task_id=task["task_id"])), result)
+
+        counts = iter([5, 4])
+
+        def model(*args, **kwargs):
+            plan = response(next(counts))
+            validate(plan, PLAN, "model response")
+            return plan
+
+        with patch("delegate.ask", side_effect=model) as ask:
+            result = call_tool(self.store, self.config, "codex", "plan", dict(args, tier="complex"))
+            self.assertIn("at most 4 steps", ask.call_args.args[3])
+            self.assertEqual(len(result["plan"]["steps"]), 4)
+
+        self.config["codex"]["limits"]["model_calls"] = 8
+        with patch("delegate.ask", return_value=response(3)) as ask:
+            with self.assertRaisesRegex(ValueError, "focused plan has too many steps"):
+                call_tool(self.store, self.config, "codex", "revise", revision)
+            self.assertEqual(ask.call_count, 1)
 
     def test_planner_path_retry(self):
         self.config["codex"]["focused"] = {"seconds": 60}
