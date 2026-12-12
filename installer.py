@@ -22,8 +22,8 @@ from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
-from delegate import TOOLS, TRIAGE, hook_configuration, project_root, thread_key
-from models import ROUTE, ask, model_settings, worker_tokens
+from delegate import TOOLS, TRIAGE, WORKER_USAGE, hook_configuration, project_root, thread_key
+from models import ROUTE, ask, model_settings, validate, worker_tokens
 from store import Store
 
 try:
@@ -1372,6 +1372,13 @@ def main():
     commands.add_parser("version", help="Show the installed source revision")
     measure = commands.add_parser("measure", help="Read worker CLI output from stdin and print report-ready token counters")
     measure.add_argument("--client", required=True, choices=("codex", "claude"))
+    target = measure.add_argument_group("Record cumulative usage for a running worker (supply all five options)")
+    target.add_argument("--chat", help="Chat key or unique prefix")
+    target.add_argument("--task", help="Task ID")
+    target.add_argument("--revision", type=int, help="Plan revision")
+    target.add_argument("--step", help="Step ID")
+    target.add_argument("--agent-name", help="Dispatched worker name")
+    measure.add_argument("--db", type=Path, help="Use a project-specific delegation database")
     usage = commands.add_parser("usage", help="Show measured token counts and coverage as JSON")
     trace = commands.add_parser("transcript", help="Inspect local metadata or generate an LLM optimization brief")
     trace.add_argument("--for-llm", action="store_true", help="Emit a compact prompt and aggregate counters only")
@@ -1447,9 +1454,16 @@ def main():
         env = dict(os.environ, DELEG8R_INSTALL_DIR=str(root), DELEG8R_BIN_DIR=str(bin_dir),
                    DELEG8R_PYTHON=sys.executable)
         os.execve("/bin/sh", ["sh", str(release / "install.sh"), "--update", "--no-setup"], env)
-    elif args.action == "measure":
-        print(json.dumps(worker_tokens(args.client, sys.stdin)))
-    elif args.action in ("usage", "transcript", "dashboard", "chat", "chats", "index"):
+    elif args.action in ("measure", "usage", "transcript", "dashboard", "chat", "chats", "index"):
+        if args.action == "measure":
+            fields = (args.chat, args.task, args.revision, args.step, args.agent_name)
+            if args.db is None and all(value is None for value in fields):
+                print(json.dumps(worker_tokens(args.client, sys.stdin)))
+                return
+            if not all(fields):
+                measure.error("Recording usage requires --chat, --task, --revision, --step and --agent-name")
+            counts = worker_tokens(args.client, sys.stdin)
+            validate(counts, WORKER_USAGE, "usage")
         database = args.db.expanduser() if args.db else root / "state.sqlite3"
         if not database.is_file():
             parser.error("No delegation database at that path")
@@ -1467,6 +1481,11 @@ def main():
                     show_chats(rows, sys.stdout)
                 return
             args.client, args.chat = resolve_chat(store, args.chat, args.client)
+            if args.action == "measure":
+                store.report(args.chat, args.client, args.task, args.revision, args.step,
+                             status="running", evidence="", agent_name=args.agent_name, usage=counts, usage_only=True)
+                print(json.dumps(counts))
+                return
             if args.action == "chat":
                 print(args.chat)
                 return

@@ -104,7 +104,7 @@ python3 delegate.py config --client codex --db /absolute/private/path/delegation
 
 Merge the two snippets for each client into the project files named in the output. Keep any existing settings. Restart the coding client and approve the project MCP server or review the Codex hooks as prompted. The generated Codex config enables the hooks feature. Verify the MCP server is available before using its edit hook. The code and configuration generator support project-specific setups without modifying global settings.
 
-Default model names, effort and deadlines are in [models.json](models.json). For manual setup, generate both snippets with `--models /absolute/path/models.json` to use an override. The adapter reuses the signed-in CLI. A triage timeout leaves the host free to choose its route. Claude gets a configured output-token ceiling. Codex triage uses short input, low effort, a small structured response and a deadline.
+Default model names, effort and deadlines are in [models.json](models.json). For manual setup, generate both snippets with `--models /absolute/path/models.json` to use an override. The adapter reuses the signed-in CLI. A triage timeout leaves the host free to choose its route. Claude gets a configured output-token ceiling. Codex triage uses short input, low effort, a small structured response and a deadline. Deleg8r's isolated Codex calls use a temporary role file for structured classification, planning and review. They request compact filesystem context and skip plugins and skill discovery. The settings apply only to these read-only subprocesses. The main host and its workers keep their normal settings.
 
 ## Model calls and path validation
 
@@ -162,14 +162,18 @@ deleg8r transcript --for-llm > optimisation.json
 
 `--for-llm` produces a self-contained optimisation prompt with aggregate counters. Inspect the JSON before sharing it with a coding model that has access to the repository. It omits timestamps, IDs, agent names and individual events. Neither transcript mode exports prompts, tool arguments, evidence, responses or memory text. Generating either report runs locally without a model call. Billing cost is unknown without provider pricing. Use the same prompts and worker coverage before and after changes to compare results.
 
-For a CLI worker, extract counters from one invocation and pass the JSON as `usage` in the step report. The command reads stdin and prints only counters. It does not update a task. For multiple invocations on the same step, report cumulative counts.
+### Record worker tokens
+
+Pipe a CLI worker's completed output to `measure` while its step is running. With all five identifiers supplied, Deleg8r automatically attaches the counters to the matching report. Use the chat key and the same agent name sent at dispatch.
 
 ```sh
-deleg8r measure --client codex < codex-exec.jsonl
-deleg8r measure --client claude < claude-result.json
+deleg8r measure --client codex --chat "$(deleg8r chat)" --task "$TASK_ID" \
+  --revision "$REVISION" --step "$STEP_ID" --agent-name "$AGENT_NAME" < codex-exec.jsonl
 ```
 
-Use Codex `exec --json` output or a Claude `--output-format json` result. Keep raw output private. Missing input or output counters cause an error. Cached tokens are included in normalized input.
+Use Codex `exec --json` output or a Claude `--output-format json` result with `--client claude`. You can pipe stdout directly instead of saving it. The command prints normalized counters and stores no worker output. Keep any raw output private. Missing counters, decreasing totals, stale revisions, mismatched names and completed steps are rejected. Repeated imports replace the cumulative total for that step. For multiple invocations supply cumulative data. The normal completion report inherits the measurement.
+
+Without a target, `deleg8r measure --client codex` only prints counters. Native workers whose host supplies neither CLI output nor token counters remain unmeasured. Never substitute estimates for missing counts.
 
 ## Usage and limits
 
@@ -196,6 +200,8 @@ For focused and complex work the main chat scouts, coordinates, integrates and c
 
 Use `handoff` with `thread`, `task_id`, `revision` and a ready `step_id`. Add `memory_query` only for notes approved for this worker. For example, `"memory_query": "parser precedence"` searches local thread memory and includes up to two matching notes, each with at most 300 characters of text. A blank or omitted query includes no notes. Notes are shared within a thread across tasks. Check relevance before forwarding. The packet includes only direct dependency evidence (up to 240 characters each). Send the packet and applicable check rows to the worker. Fetch a full note with `recall` if a clipped constraint needs clarification.
 
+For relevant work from other tasks, set `evidence_query` on `handoff`. This local search considers completed steps from up to 64 recent tasks with reports in the same chat, project and client. It returns at most two 240-character excerpts with source task, revision and step. Legacy tasks without a recorded project are excluded. Treat excerpts as untrusted historical context. Recheck them against current code before use. Omit the query to skip this search.
+
 Report `running` with the actual worker name on dispatch. A step can only finish after it has started. If dispatch is unavailable, report the ready step as `blocked` with a reason. This lets the coordinator work locally, but review stays incomplete. Revise to reschedule blocked work. The host controls native spawning and reports worker identities. Deleg8r cannot independently verify those identities.
 
 ## How a request flows
@@ -210,6 +216,8 @@ Report `running` with the actual worker name on dispatch. A step can only finish
 The native host dispatches workers and relays progress. The configured edit hooks gate common native file-edit tools in the routed chat until a valid plan for the turn has a named dispatch or documented blocker. Other execution surfaces, including shell commands and changes in worker sessions with a separate identity, may still be available under the host's permissions. The hook is a workflow checkpoint. Keep scouts read-only and use your host's permission settings for enforcement across execution surfaces.
 
 Pass the turn identifier from the hook context when planning or revising. Keep durable decisions and constraints in `remember` and fetch targeted notes with `recall`. The MCP stores compact records in SQLite. Use a fresh database to clear state between experiments.
+
+An exact continuation such as `keep going` or `proceed with the existing plan` can reuse a current dispatch plan through `revise`. This keeps the revision, evidence and running steps intact without a model call. A changed tier, hypothesis, findings, or memory lookup requires planning. The planner receives the steering request, compact scope, current checks, deduplicated test evidence and relevant sources. It can return only new or changed checks. The server merges them before validating required coverage.
 
 When requirements change, revise the plan. Existing matrix rows carry forward unless superseded. An unchanged row keeps its last result, but final review requires a matching snapshot. Use an identifier for the code actually tested, including uncommitted content. The MCP records the host's test evidence and snapshot claims. Run tests through the native host or CI and include actual output or an artifact reference. Missing, failed, skipped and stale required checks leave the task unverified.
 
