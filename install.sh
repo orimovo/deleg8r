@@ -2,7 +2,7 @@
 set -eu
 
 repo=orimovo/deleg8r
-revision_url=${DELEG8R_REVISION_URL:-https://api.github.com/repos/$repo/commits/main}
+revision_url=${DELEG8R_REVISION_URL:-https://api.github.com/repos/$repo/git/ref/tags/latest}
 archive_base=${DELEG8R_ARCHIVE_BASE:-https://codeload.github.com/$repo/tar.gz}
 
 if ! command -v curl >/dev/null 2>&1; then
@@ -37,7 +37,17 @@ curl -fsSL "$revision_url" -o "$staging/revision.json"
 revision=$("$python" -c '
 import json, re, sys
 with open(sys.argv[1], encoding="utf-8") as response:
-    revision = json.load(response).get("sha", "")
+    data = json.load(response)
+if not isinstance(data, dict):
+    sys.exit("deleg8r: invalid revision response")
+if "ref" in data:
+    target = data.get("object")
+    if data["ref"] != "refs/tags/latest" or not isinstance(target, dict) or target.get("type") != "commit":
+        sys.exit("deleg8r: expected latest to point directly to a commit")
+    revision = target.get("sha")
+else:
+    # Preserve commit responses from custom DELEG8R_REVISION_URL mirrors.
+    revision = data.get("sha")
 if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
     sys.exit("deleg8r: the source server returned an invalid revision")
 print(revision)

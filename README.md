@@ -5,7 +5,7 @@ A local stdio MCP and hooks for Claude Code and Codex. Requires a POSIX shell, c
 ## Install and update
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/orimovo/deleg8r/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/orimovo/deleg8r/latest/install.sh | sh
 ```
 
 This installs `deleg8r` to `~/.local/bin` and configures the MCP and hooks at user scope for Claude Code and Codex when their CLIs are present. The installer adds the launcher directory to the startup files for your default shell (Zsh, Bash, Fish, or a POSIX shell such as sh, dash, or ksh). Open a new terminal to use `deleg8r` from PATH. The installer downloads a source archive and checks versioned Python commands when `python3` is unavailable or too old. Restart the clients. Review and trust the new Codex hooks in `/hooks` or the desktop hook settings.
@@ -17,9 +17,15 @@ deleg8r update
 deleg8r version
 ```
 
-`update` fetches the current revision of `main` and switches the launcher to it after validation. Your database, model overrides, and client settings stay in place. Restart active clients to reload the MCP process. Updates also configure PATH. If you need to run the update before opening a new terminal, use `~/.local/bin/deleg8r update`.
+The installer and `deleg8r update` resolve the lightweight `latest` tag once and download the archive by commit SHA. A missing or invalid tag stops the update. `deleg8r version` prints the installed commit SHA. Older launchers use their existing updater once to pick up the tag-aware installer, then follow `latest` on subsequent updates. Your database, model overrides, and client settings stay in place. Restart active clients to reload the MCP process. Updates also configure PATH. If you need to run the update before opening a new terminal, use `~/.local/bin/deleg8r update`.
 
 Install files and SQLite state are stored in `${XDG_DATA_HOME:-$HOME/.local/share}/deleg8r`. You can place your own `models.json` there to override the bundled model and timeout settings.
+
+### Publishing versions
+
+Merging a pull request into `main` runs **Tag merged PR**. The workflow publishes an immutable `vMAJOR.MINOR.PATCH` tag and advances `latest` in one atomic push. The first version is `v0.1.0`. Subsequent merges increment the highest stable patch number. Prerelease and unrelated tags are ignored.
+
+The workflow only tags commits reachable from `main`. Closing an unmerged PR or pushing directly to `main` does not trigger it. Reruns reuse an existing version and skip merges superseded by a newer published commit. To bootstrap or recover a missed run, run **Tag merged PR** manually on `main`. The repository must allow GitHub Actions to create version tags and update `latest`. No GitHub Release is required.
 
 ## View delegation activity
 
