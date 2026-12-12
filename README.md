@@ -63,7 +63,7 @@ Use F1 for **Timeline**, F2 for **Stats**, and F3 for **Graph**. Stats aggregate
 
 Both commands use plain text when piped or with `--plain`. For the monitor, `--tail 0` shows only new events and `--once` prints history and exits. `stats`, `monitor`, and `export` accept `--db /absolute/path/state.sqlite3` for project-only setups. Restart active clients after updating so their MCP process can record new events.
 
-Worker handoffs appear when the native host calls `report`. The host can send the real worker name as `agent_name` when reporting `running`, and later reports for the step inherit it. The monitor shows `agent=unreported` when no name was supplied. It displays activity metadata without including prompts, worker briefs, or report evidence.
+Worker handoffs appear when the native host calls `report`. For new plans the host must send the real worker name as `agent_name` when reporting `running`, and later reports for the step inherit it. The monitor shows `agent=unreported` for legacy reports or blocked dispatches without a name. It displays activity metadata without including prompts, worker briefs, or report evidence.
 
 ## Connect, disconnect, or diagnose a client
 
@@ -151,16 +151,24 @@ Calls and tokens default to unlimited. They cover deleg8r model attempts per cli
 
 `parallel` limits running steps per task (1–4, automatic default 2). Dispatch only the returned `ready` IDs and report each as running. Match the suggested `role` to an available native agent. Read steps use an explorer or reviewer, test-only writes use a test writer, and other writes use an implementer. The host controls dispatch and permissions. A role never expands path scope.
 
+## Coordinator and workers
+
+For focused and complex work the main chat scouts, coordinates, integrates and checks results. Dispatch each ready step to a fresh native worker without inherited chat. Workers stay within their assigned paths and do not delegate. Every new plan or revision needs a worker. If the planner returns no steps, Deleg8r adds one read-only verification step without calling the model again.
+
+Use `handoff` with `thread`, `task_id`, `revision` and a ready `step_id`. Add `memory_query` only for notes approved for this worker. For example, `"memory_query": "parser precedence"` searches local thread memory and includes up to two matching notes, each with at most 300 characters of text. A blank or omitted query includes no notes. Notes are shared within a thread across tasks. Check relevance before forwarding. The packet includes only direct dependency evidence (up to 240 characters each). Send the packet and applicable check rows to the worker. Fetch a full note with `recall` if a clipped constraint needs clarification.
+
+Report `running` with the actual worker name on dispatch. A step can only finish after it has started. If dispatch is unavailable, report the ready step as `blocked` with a reason. This lets the coordinator work locally, but review stays incomplete. Revise to reschedule blocked work. The host controls native spawning and reports worker identities. Deleg8r cannot independently verify those identities.
+
 ## How a request flows
 
 | Existing action | Bundled data |
 |---|---|
-| Prompt routing | Greetings, acknowledgements, short status and continuation messages, and typo-only prompts take the local fast path. Identical trimmed prompts reuse a one-hour cache scoped to the thread, root and triage settings. Triage receives at most 2,000 characters with a truncation flag. A delegated route includes a one-line hypothesis or a question for a scout. |
+| Prompt routing | Greetings, acknowledgements, short status and continuation messages, and typo-only prompts take the local fast path. Explicit work orders starting with implement, refactor, benchmark, optimise, optimize, debug or audit also skip model triage. Explicit delegation opt-outs like ‘do not delegate’ stay direct. Identical trimmed prompts reuse a one-hour cache scoped to the thread, root and triage settings. Triage receives at most 2,000 characters with a truncation flag. A delegated route includes a one-line hypothesis or a question for a scout. |
 | `plan` or `revise` | The host brings the hypothesis and sourced findings from read-only investigation. Keep the request within 6,000 characters and supply a memory_query for targeted notes. The selected planner returns work assignments and a small matrix together. A matrix row names a scenario and expected result, whether it is required, and the finding it covers when relevant. |
 | `report` | A worker's progress can include results with matrix IDs, a code snapshot, an outcome, command or manual-check evidence, and an optional baseline. One result can cover several rows when the same evidence establishes the same outcome for each. |
 | `review` | The host bundles final integration evidence and any final test results. The server checks finished steps and current passing results for all required rows locally. It asks the selected model for additional review on complex tasks after those checks pass. |
 
-The native host dispatches workers and relays progress. The configured edit hooks gate common native file-edit tools in the routed chat until a valid plan for the turn is stored. Other execution surfaces, including shell commands and changes in worker sessions with a separate identity, may still be available under the host's permissions. The hook is a workflow checkpoint. Keep scouts read-only and use your host's permission settings for enforcement across execution surfaces.
+The native host dispatches workers and relays progress. The configured edit hooks gate common native file-edit tools in the routed chat until a valid plan for the turn has a named dispatch or documented blocker. Other execution surfaces, including shell commands and changes in worker sessions with a separate identity, may still be available under the host's permissions. The hook is a workflow checkpoint. Keep scouts read-only and use your host's permission settings for enforcement across execution surfaces.
 
 Pass the turn identifier from the hook context when planning or revising. Keep durable decisions and constraints in `remember` and fetch targeted notes with `recall`. The MCP stores compact records in SQLite. Use a fresh database to clear state between experiments.
 

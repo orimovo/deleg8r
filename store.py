@@ -216,6 +216,17 @@ def write_project_file(directory, data):
             os.unlink(tmp, dir_fd=directory)
 
 
+def ready_steps(task, parallel):
+    reports = task["reports"]
+    slots = max(0, parallel - sum(r["status"] == "running" for r in reports.values()))
+    return [
+        step["id"] for step in task["plan"]["steps"]
+        if step["id"] not in reports and all(
+            reports.get(dep, {}).get("status") == "done" for dep in step["needs"]
+        )
+    ][:slots]
+
+
 def check_worker_capacity(reports, parallel):
     if sum(report["status"] == "running" for report in reports.values()) >= parallel:
         raise ValueError("Worker limit reached. Wait for a running step.")
@@ -579,7 +590,7 @@ class Store:
             self.db.execute("DELETE FROM prompt_gates WHERE thread=? AND turn=? AND task_id IS NULL",
                             (thread, turn))
 
-    def unlock_prompt(self, thread, turn, task_id):
+    def bind_prompt_task(self, thread, turn, task_id):
         if turn:
             self.db.execute(
                 "UPDATE prompt_gates SET task_id=? WHERE thread=? AND turn=?",
@@ -588,9 +599,14 @@ class Store:
 
     def edit_requires_plan(self, thread, turn):
         row = self.db.execute(
-            "SELECT * FROM prompt_gates WHERE thread=? AND task_id IS NULL", (thread,),
+            """SELECT g.turn, t.plan, t.reports FROM prompt_gates g
+               LEFT JOIN tasks t ON t.id=g.task_id AND t.thread=g.thread WHERE g.thread=?""", (thread,),
         ).fetchone()
-        return row is not None and (turn is None or row["turn"] == turn)
+        if row is None or (turn is not None and row["turn"] != turn):
+            return False
+        if row["plan"] is None:
+            return True
+        return bool(json.loads(row["plan"]).get("requires_dispatch") and not json.loads(row["reports"]))
 
     def get_task(self, thread, client, task_id):
         row = self.db.execute(
@@ -612,7 +628,7 @@ class Store:
                 "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?)",
                 (task_id, thread, client, tier, 1, 1, json.dumps(plan), "{}"),
             )
-            self.unlock_prompt(thread, turn, task_id)
+            self.bind_prompt_task(thread, turn, task_id)
             self.link_prompt(thread, client, turn, task_id, model_call)
             self.record_activity("plan", client, tier, task_id=task_id, revision=1)
         return self.get_task(thread, client, task_id)
@@ -632,7 +648,7 @@ class Store:
                 if row == old_rows.get(row["id"]) and row["id"] in previous["tests"]
             }
             self.save_tests(previous["id"], retained)
-            self.unlock_prompt(previous["thread"], turn, previous["id"])
+            self.bind_prompt_task(previous["thread"], turn, previous["id"])
             self.link_prompt(previous["thread"], previous["client"], turn, previous["id"], model_call)
             self.record_activity("revise", previous["client"], tier,
                                  task_id=previous["id"], revision=previous["revision"] + 1)
@@ -681,6 +697,21 @@ class Store:
             reports = task["reports"]
             update = {"status": status, "evidence": evidence}
             previous = reports.get(step_id, {})
+            if task["plan"].get("requires_dispatch"):
+                if not previous and step_id not in ready_steps(task, parallel):
+                    raise ValueError("Dispatch only a ready step")
+                if status == "blocked" and not evidence.strip():
+                    raise ValueError("Explain why the worker is blocked")
+                if status == "done" and previous.get("status") not in {"running", "done"}:
+                    raise ValueError("Report the named worker running before completion")
+                if agent_name is not None:
+                    agent_name = agent_name.strip()
+                    if agent_name.lower() in {"", "/root", "coordinator", "host", "main"}:
+                        raise ValueError("Supply the native worker name")
+                    if previous.get("agent_name") not in (None, agent_name):
+                        raise ValueError("Worker identity changed. Revise before reassigning.")
+                if status == "running" and not (agent_name or previous.get("agent_name")):
+                    raise ValueError("Supply agent_name when dispatching a worker")
             agent_name = agent_name or previous.get("agent_name")
             if agent_name:
                 update["agent_name"] = agent_name

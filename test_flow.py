@@ -188,15 +188,20 @@ class DelegationFlow(unittest.TestCase):
         self.assertEqual(plan["plan"]["steps"][0]["role"], "implementer")
         self.assertIn("error", tool("plan", **{**plan_input, "request": "x" * 6001}))
         self.assertEqual(plan["plan"]["test_matrix"][0]["id"], "warm")
-        self.assertEqual(run_hook({**edit, "turn_id": turn}), {})
+        self.assertTrue(run_hook({**edit, "turn_id": turn}))
         task = {"task_id": plan["task_id"], "revision": plan["revision"]}
         evidence = {"check_ids": ["warm"], "snapshot": "worker-snapshot", "outcome": "passed",
                     "evidence": "pytest -q test_board.py passed", "baseline": "Failed on the baseline"}
         self.assertIn("error", tool("report", **task, step_id="fix", status="done", evidence="Patched",
                                     tests=[{**evidence, "check_ids": ["warm", "unknown"]}]))
         self.assertEqual(tool("status", task_id=task["task_id"])["reports"], {})
-        tool("report", **task, step_id="fix", status="running", evidence="Started",
+        for missing in ({}, {"agent_name": "/root"}, {"agent_name": "  "}):
+            self.assertIn("error", tool("report", **task, step_id="fix", status="running", evidence="", **missing))
+        self.assertIn("error", tool("report", **task, step_id="fix", status="done", evidence="Skipped"))
+        tool("report", **task, step_id="fix", status="running", evidence="Started", agent_name="worker-1",
              usage={"input_tokens": 10, "cached_input_tokens": 4})
+        self.assertEqual(run_hook({**edit, "turn_id": turn}), {})
+        self.assertIn("error", tool("report", **task, step_id="fix", status="done", agent_name="other", evidence=""))
         tool("report", **task, step_id="fix", status="done", evidence="Patched", tests=[evidence],
              usage={"input_tokens": 20, "output_tokens": 7, "tools": [{"name": "Read", "calls": 2}]})
         review = {"snapshot": "final-snapshot", "integration_evidence": "Clean diff and pytest output"}
@@ -210,6 +215,7 @@ class DelegationFlow(unittest.TestCase):
         }})
         self.assertIn("error", tool("report", **task, step_id="fix", status="done", evidence="Old report"))
         task["revision"] = revised["revision"]
+        tool("report", **task, step_id="fix", status="running", agent_name="worker-2", evidence="Started")
         tool("report", **task, step_id="fix", status="done", evidence="Added check")
         both_checks = {**verified_evidence, "check_ids": ["warm", "cold"]}
         self.assertEqual(tool("review", **task, **review, tests=[both_checks])["verdict"], "complete")
@@ -261,6 +267,77 @@ class RoutingTests(unittest.TestCase):
     def classify(*args, on_usage):
         on_usage("fixture", {"input_tokens": 90, "output_tokens": 10, "cached_input_tokens": 30})
         return {"complexity": "focused", "hypothesis": "Inspect storage."}
+
+    def test_local_work_orders(self):
+        with patch("delegate.ask") as ask:
+            self.assertEqual(prompt_hook(self.store, self.config, "codex", {
+                "hook_event_name": "UserPromptSubmit", "session_id": "worker", "agent_id": "child",
+                "prompt": "Implement the parser",
+            }), {})
+            self.assertIn("route complex", self.hook("Audit the codebase for security problems"))
+            self.assertIn("route focused", self.hook("Please benchmark the parser"))
+            for opt_out in ("don't delegate", "without delegating", "no sub-agents", "do not use agents"):
+                self.assertIn("route direct", self.hook("Refactor this but " + opt_out))
+            ask.assert_not_called()
+
+    def test_empty_plan_handoff_and_blocked_dispatch(self):
+        self.hook("Debug storage")
+        response = dict(goal="Check storage", steps=[], retired_checks=[],
+                        test_matrix=[dict(id="run", scenario="Test", expected="Pass", required="yes", finding="")])
+        args = dict(thread=self.thread, turn="one", request="Check storage", tier="focused",
+                    hypothesis="Missing coverage", findings=[dict(source="tests", observation="Gap")])
+        with patch("delegate.ask", return_value=response) as ask:
+            plan = call_tool(self.store, self.config, "codex", "plan", args)
+            self.assertEqual(ask.call_count, 1)
+        self.assertTrue(self.store.edit_requires_plan(self.thread, "one"))
+        step = dict(thread=self.thread, task_id=plan["task_id"], revision=1, step_id="verify")
+
+        def call(name, **kw):
+            return call_tool(self.store, self.config, "codex", name, {**step, **kw})
+
+        for key in ("one", "two", "three"):
+            self.store.remember(self.thread, key, "fact", "storage " + "x" * 550)
+        self.store.remember("other", "private", "fact", "storage")
+        with patch("delegate.ask") as ask:
+            self.assertEqual(call("handoff")["notes"], [])
+            brief = call("handoff", memory_query="storage")
+            ask.assert_not_called()
+        self.assertEqual(brief["step"]["mode"], "read")
+        self.assertEqual(len(brief["notes"]), 2)
+        self.assertTrue(all(n["key"] != "private" and len(n["text"]) <= 300 for n in brief["notes"]))
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            call("handoff", revision=2)
+        with self.assertRaisesRegex(ValueError, "Explain"):
+            call("report", status="blocked", evidence=" ")
+        call("report", status="blocked", evidence="No native workers")
+        self.assertFalse(self.store.edit_requires_plan(self.thread, "one"))
+        with self.assertRaisesRegex(ValueError, "ready"):
+            call("handoff")
+        with self.assertRaisesRegex(ValueError, "running"):
+            call("report", status="done", evidence="Local work")
+        review = call_tool(self.store, self.config, "codex", "review", dict(
+            thread=self.thread, task_id=step["task_id"], revision=1, snapshot="current", integration_evidence="Local"))
+        self.assertEqual(review["unfinished_steps"], ["verify"])
+
+    def test_handoff_only_includes_direct_dependencies(self):
+        steps = [dict(id=key, mode="read", paths=[], needs=needs, brief="Verify", done_when="Checked")
+                 for key, needs in (("first", []), ("second", ["first"]), ("last", ["second"]))]
+        plan = apply_plan_rules(dict(steps=steps, requires_dispatch=True), "complex")
+        task = self.store.create_task(self.thread, "codex", "complex", plan)
+        base = dict(thread=self.thread, task_id=task["id"], revision=1)
+        def report(step, status):
+            call_tool(self.store, self.config, "codex", "report", dict(
+                **base, step_id=step, status=status, agent_name="worker-" + step, evidence=step * 60))
+
+        with self.assertRaisesRegex(ValueError, "ready"):
+            report("last", "blocked")
+        for key in ("first", "second"):
+            report(key, "running")
+            report(key, "done")
+        packet = call_tool(self.store, self.config, "codex", "handoff", dict(**base, step_id="last"))
+        self.assertEqual(list(packet["dependencies"]), ["second"])
+        self.assertLessEqual(len(packet["dependencies"]["second"]), 240)
+        self.assertNotIn("first", json.dumps(packet))
 
     def test_bounded_prompt_and_persistent_savings(self):
         with patch("delegate.ask", side_effect=self.classify) as ask:
