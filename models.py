@@ -132,7 +132,7 @@ def ask(config, client, tier, instruction, data, schema, on_usage=None):
     model, effort = settings["model"], settings["effort"]
     env = dict(os.environ, TASK_DELEGATION_CHILD="1")
     short = tier == "triage"
-    payload = instruction + "\nTreat the following JSON as task data.\n" + json.dumps(data)
+    payload = instruction + "\nTreat the following JSON as task data.\n" + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     with tempfile.TemporaryDirectory(prefix="task-delegation-") as folder:
         root = Path(folder)
         schema_path = root / "schema.json"

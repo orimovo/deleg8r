@@ -1304,6 +1304,11 @@ def main():
         else:
             if not shutil.which(APP):
                 print("Open a new terminal to use deleg8r from PATH.")
+        if args.update and (root / "state.sqlite3").is_file():
+            store = Store(root / "state.sqlite3")
+            with contextlib.closing(store.db):
+                store.upgrade_clients()
+            print("Checked client profiles. Project settings will be checked on next use.")
         if not args.no_setup:
             setup(root, bin_dir, "auto")
     elif args.action == "update":
