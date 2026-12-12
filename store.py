@@ -1,10 +1,15 @@
-"""SQLite state shared by short-lived hooks and each client's MCP process."""
+"""Local state shared by short-lived hooks and each client's MCP process."""
 
+import contextlib
+import fcntl
 import json
+import os
 import re
 import sqlite3
+import stat
 import time
 import uuid
+from pathlib import Path
 
 
 SCHEMA = """
@@ -139,6 +144,78 @@ CREATE TABLE IF NOT EXISTS prompt_gates (
 """
 
 
+PROFILE_VERSION = 1
+CONFIG_LIMIT = 32768
+
+
+def lock_project(directory):
+    # Concurrent hosts share this directory. Bound the wait for a stalled writer.
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
+@contextlib.contextmanager
+def project_file(root):
+    """Serialize local edits without following a checkout's .deleg8r symlink."""
+    path = Path(root) / ".deleg8r"
+    path.mkdir(mode=0o755, exist_ok=True)
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        lock_project(directory)
+        try:
+            fd = os.open("config.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            data = {}
+        else:
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError("Expected a regular project config")
+                raw = source.read(CONFIG_LIMIT + 1)
+            if len(raw) > CONFIG_LIMIT:
+                raise ValueError("Project config too large")
+            data = json.loads(raw)
+        original = json.dumps(data, sort_keys=True)
+        yield data
+        if json.dumps(data, sort_keys=True) != original:
+            write_project_file(directory, data)
+    finally:
+        os.close(directory)
+
+
+def project_sample(path):
+    """Bound optional discovery reads and ignore links, devices and unavailable files."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                return source.read(16384).decode("utf-8", errors="ignore")
+    except OSError:
+        pass
+    return ""
+
+
+def write_project_file(directory, data):
+    raw = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode()
+    if len(raw) > CONFIG_LIMIT:
+        raise ValueError("Project config too large")
+    tmp = f".config-{uuid.uuid4().hex}"
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o644, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as target:
+            target.write(raw)
+        os.replace(tmp, "config.json", src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=directory)
+
+
 def check_worker_capacity(reports, parallel):
     if sum(report["status"] == "running" for report in reports.values()) >= parallel:
         raise ValueError("Worker limit reached. Wait for a running step.")
@@ -194,6 +271,21 @@ class Store:
                 (thread, limit),
             )
         return [dict(row) for row in rows]
+
+    def upgrade_clients(self, client=None):
+        """Upgrade existing overrides, initializing only a client actually in use."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if client:
+                self.db.execute("INSERT OR IGNORE INTO profiles VALUES (?, '', ?)",
+                                (client, json.dumps({"version": PROFILE_VERSION})))
+            rows = self.db.execute("SELECT client,settings FROM profiles WHERE root=''").fetchall()
+            for name, raw in rows:
+                settings = json.loads(raw)
+                if settings.get("version", 0) < PROFILE_VERSION:
+                    settings["version"] = PROFILE_VERSION
+                    self.db.execute("UPDATE profiles SET settings=? WHERE client=? AND root=''",
+                                    (json.dumps(settings), name))
 
     def bind_project(self, client, thread, root):
         with self.db:

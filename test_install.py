@@ -102,6 +102,26 @@ class InstallTest(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), updated)
 
+    def test_update_migrates_client_defaults_without_touching_projects(self):
+        self.install("--no-setup")
+        store = Store(self.state / "state.sqlite3")
+        self.addCleanup(store.db.close)
+        project = Path(self.env["HOME"]) / "project"
+        project.mkdir()
+        store.bind_project("claude", "thread", str(project))
+        custom = {"models": {"focused": "preferred"}, "parallel": 1}
+        store.save_profile("claude", "", custom)
+        store.save_profile("claude", str(project), {"parallel": 1})
+        store.remember("thread", "keep", "fact", "private")
+        self.publish("New release")
+        for _ in range(2):
+            self.assertIn("Checked client profiles", self.run_command(self.launcher, "update").stdout)
+            _, client, saved = store.profiles("claude", "thread")
+            self.assertEqual(client, {**custom, "version": 1})
+            self.assertEqual(saved, {"parallel": 1})
+            self.assertEqual(store.recall("thread", "private", 1)[0]["text"], "private")
+            self.assertFalse((project / ".deleg8r").exists())
+
     def test_install_configures_path_in_fresh_shells(self):
         home = Path(self.env["HOME"])
         self.launcher = home / "bin with 'quotes' and [brackets]" / "deleg8r"

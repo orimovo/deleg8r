@@ -11,10 +11,11 @@ import sqlite3
 import sys
 import time
 import uuid
+from itertools import islice
 from pathlib import Path, PurePosixPath
 
 from models import FINDING, PLAN, ROUTE, TEST_RESULT, array, ask, choice, integer, object_schema, string, validate
-from store import Store
+from store import PROFILE_VERSION, Store, project_file, project_sample
 
 
 TRIAGE = """Classify this coding-tool user message. direct: small/local fix, single question,
@@ -68,7 +69,7 @@ ROLES = ("explorer", "reviewer", "implementer", "test-writer")
 TIERS = ("triage", "focused", "complex")
 TOOLS = {
     "setup": (
-        "Inspect local settings or apply/reset one scope. Configure this client first, then the hook project. "
+        "Inspect automatic settings or apply/reset client defaults or portable project overrides. "
         "Use only available native agent names and explicitly selected client models. Apply replaces that scope.",
         object_schema({"thread": THREAD, "action": choice("inspect", "apply", "reset"),
                        "scope": choice("client", "project"), "parallel": integer(1, 4),
@@ -132,6 +133,8 @@ def project_root(cwd):
 def effective_settings(config, client, base, project):
     settings = dict(config.get(client, {}))
     limits = dict(client_limits(config, client))
+    if base and "parallel" not in base:
+        limits.setdefault("parallel", 2)
     agents = {}
     for profile in (base, project):
         if profile is None:
@@ -146,16 +149,93 @@ def effective_settings(config, client, base, project):
     return {**config, client: settings}, agents
 
 
-def project_markers(root):
-    markers = ("AGENTS.md", "CLAUDE.md", "pyproject.toml", "package.json", "Cargo.toml",
-               "go.mod", "pubspec.yaml", "Makefile", "tests", "test", "pytest.ini",
-               "requirements.txt", "build.gradle", "pom.xml", "global.json")
-    return [name for name in markers if (Path(root) / name).exists()]
+STACKS = {
+    "Python": ("pyproject.toml", "requirements.txt", "setup.py", "pytest.ini"),
+    "Node": ("package.json",), "TypeScript": ("tsconfig.json",),
+    "Rust": ("Cargo.toml",), "Go": ("go.mod",), "Dart": ("pubspec.yaml",),
+    "JVM": ("pom.xml", "build.gradle", "build.gradle.kts"), ".NET": ("global.json",),
+    "Ruby": ("Gemfile",), "KScript": (".kscript",), "Flutter": (),
+}
+TESTS = {
+    "pytest": ("pytest.ini", "conftest.py", "tests/conftest.py"),
+    "Jest": ("jest.config.js", "jest.config.ts"),
+    "Vitest": ("vitest.config.ts", "vitest.config.js"),
+    "Playwright": ("playwright.config.ts", "playwright.config.js"),
+    "Cypress": ("cypress.config.ts", "cypress.config.js"),
+    "Cargo test": ("Cargo.toml",), "Go test": ("go.mod",), "unittest": (),
+}
+CONVENTIONS = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", ".editorconfig",
+               "Makefile", "justfile", "tests", "test", "src", ".github/workflows")
+MARKERS = tuple(sorted(set(CONVENTIONS).union(*STACKS.values(), *TESTS.values())))
+DETECTED = {"markers": MARKERS, "stack": tuple(STACKS), "tests": tuple(TESTS),
+            "conventions": CONVENTIONS}
+PROJECT_OPTIONS = object_schema({"parallel": integer(1, 4),
+                                 "agents": object_schema({role: string(80) for role in ROLES}, ROLES)},
+                                ("parallel", "agents"))
+PROJECT_SCHEMA = object_schema({
+    "version": integer(0, PROFILE_VERSION),
+    "clients": object_schema({client: PROJECT_OPTIONS for client in ("claude", "codex")}, ("claude", "codex")),
+    "detected": object_schema({key: array(choice(*names), len(names)) for key, names in DETECTED.items()}),
+}, ("version", "clients", "detected"))
 
 
-def validate_profile(settings, scope, options, base):
-    if scope == "project" and (base is None or "models" in options):
-        raise ValueError("Configure the client first. Only client scope accepts models.")
+def python_sample(root):
+    # Keep discovery bounded even for generated trees and large monorepos.
+    try:
+        with os.scandir(root) as entries:
+            names = [e.name for e in islice(entries, 256) if e.name.endswith(".py")]
+    except OSError:
+        return False, ""
+    tests = sorted(n for n in names if n.startswith("test_") or n.endswith("_test.py"))
+    return bool(names), "\n".join(project_sample(root / name) for name in tests[:3])
+
+
+def detect_project(root):
+    root = Path(root)
+    found = {name for name in MARKERS if (root / name).exists()}
+    stack = {name for name, files in STACKS.items() if found.intersection(files)}
+    tests = {name for name, files in TESTS.items() if found.intersection(files)}
+    python, sample = python_sample(root)
+    if python:
+        stack.add("Python")
+        tests.update(re.findall(r"(?m)^\s*(?:import|from)\s+(pytest|unittest)\b", sample))
+    if "pyproject.toml" in found and "[tool.pytest" in project_sample(root / "pyproject.toml"):
+        tests.add("pytest")
+    if "package.json" in found:
+        package = project_sample(root / "package.json")
+        for key, name in (("jest", "Jest"), ("vitest", "Vitest"), ("@playwright/test", "Playwright"),
+                          ("cypress", "Cypress")):
+            if re.search(r'"' + re.escape(key) + r'"\s*:', package):
+                tests.add(name)
+    if "pubspec.yaml" in found and "sdk: flutter" in project_sample(root / "pubspec.yaml"):
+        stack.add("Flutter")
+    return {"markers": sorted(found), "stack": sorted(stack), "tests": sorted(tests),
+            "conventions": sorted(found.intersection(CONVENTIONS))}
+
+
+def portable_profile(root, client, change=None):
+    path = Path(root)
+    if path == Path.home().resolve() or path == path.parent or path.is_symlink():
+        raise ValueError("Cannot use home, filesystem root or symlink as project")
+    with project_file(root) as data:
+        validate(data, PROJECT_SCHEMA, "project")
+        for options in data.get("clients", {}).values():
+            validate_profile({}, "project", options)
+        if data.get("version", 0) < PROFILE_VERSION or "detected" not in data or change is not None:
+            data["detected"] = detect_project(root)
+        data["version"] = PROFILE_VERSION
+        clients = data.setdefault("clients", {})
+        if change is not None:
+            if change:
+                clients[client] = change
+            else:
+                clients.pop(client, None)
+        return {**data["detected"], **clients.get(client, {})}
+
+
+def validate_profile(settings, scope, options):
+    if scope == "project" and "models" in options:
+        raise ValueError("Only client scope accepts models.")
     for tier, model in options.get("models", {}).items():
         if tier not in settings or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", model):
             raise ValueError("Invalid model identifier or missing tier configuration")
@@ -164,32 +244,48 @@ def validate_profile(settings, scope, options, base):
             raise ValueError("Use a native agent identifier")
 
 
-def next_scope(root, base, project):
-    if base is None:
-        return "client"
-    return "project" if root and project is None else None
+def load_profiles(store, client, thread):
+    root, base, legacy = store.profiles(client, thread)
+    if base is None or base.get("version", 0) < PROFILE_VERSION:
+        store.upgrade_clients(client)
+        _, base, legacy = store.profiles(client, thread)
+    if not root:
+        return root, base, None, None
+    try:
+        portable = portable_profile(root, client)
+    except (OSError, ValueError, RecursionError):
+        return root, base, legacy, "Cannot use .deleg8r/config.json. Check file permissions, format and version."
+    # Keep private preferences from pre-portable releases local until explicitly replaced.
+    overrides = {k: v for k, v in (legacy or {}).items() if k in ("agents", "parallel")}
+    return root, base, {**portable, **overrides}, None
+
+
+def update_profile(store, config, client, args, root):
+    scope = args.get("scope")
+    if not scope or (scope == "project" and not root):
+        raise ValueError("Select client or a project with a working directory from the prompt hook")
+    options = {key: args[key] for key in ("parallel", "agents", "models") if key in args}
+    validate_profile(config.get(client, {}), scope, options)
+    if scope == "client":
+        store.save_profile(client, "", {"version": PROFILE_VERSION, **options})
+    else:
+        portable_profile(root, client, options)
+        store.save_profile(client, root, None)
 
 
 def setup(store, config, client, args):
-    root, base, project = store.profiles(client, args["thread"])
-    action, scope = args.get("action", "inspect"), args.get("scope")
-    options = {key: args[key] for key in ("parallel", "agents", "models") if key in args}
-    if action != "apply" and options:
+    action = args.get("action", "inspect")
+    if action != "apply" and {"parallel", "agents", "models"}.intersection(args):
         raise ValueError("Settings require action apply")
+    root, base, project, warning = load_profiles(store, client, args["thread"])
     if action != "inspect":
-        if not scope or (scope == "project" and not root):
-            raise ValueError("Select client or a project with a working directory from the prompt hook")
-        if action == "apply":
-            validate_profile(config.get(client, {}), scope, options, base)
-            if scope == "project":
-                options["markers"] = project_markers(root)
-        store.save_profile(client, root if scope == "project" else "", options if action == "apply" else None)
-        root, base, project = store.profiles(client, args["thread"])
+        update_profile(store, config, client, args, root)
+        root, base, project, warning = load_profiles(store, client, args["thread"])
     effective, agents = effective_settings(config, client, base, project)
     return {"client": client, "project_root": root or None, "client_profile": base,
             "project_profile": project, "agents": agents, "limits": client_limits(effective, client),
             "models": {tier: effective[client][tier]["model"] for tier in TIERS if tier in effective[client]},
-            "next_scope": next_scope(root, base, project)}
+            "next_scope": None, "warning": warning}
 
 
 def worker_role(step):
@@ -396,7 +492,7 @@ def call_tool(store, config, client, name, args):
         return memory_tool(store, client, name, args)
     if name == "setup":
         return setup(store, config, client, args)
-    _, base, project = store.profiles(client, thread)
+    _, base, project, _ = load_profiles(store, client, thread)
     config, agents = effective_settings(config, client, base, project)
     limits = config[client]["limits"]
     parallel = limits.get("parallel", 4)
@@ -444,8 +540,13 @@ def plan_task(store, config, client, args, previous, project, agents):
     }
     task_data["host"] = client
     task_data["parallel"] = parallel
-    if project and project.get("markers"):
-        task_data["project_markers"] = project["markers"]
+    if project:
+        if project.get("markers"):
+            task_data["project_markers"] = project["markers"]
+        if project.get("tests"):
+            task_data["test_frameworks"] = project["tests"]
+        if project.get("stack"):
+            task_data["stack"] = project["stack"]
     if previous:
         prior = planner_context(previous)
         prior["plan"] = {k: v for k, v in old_plan.items() if k not in ("findings", "hypothesis")}
@@ -513,7 +614,7 @@ def prompt_hook(store, config, client, event):
     prompt = prompt.strip()
     root = project_root(event.get("cwd"))
     store.bind_project(client, thread, root)
-    _, base, project = store.profiles(client, thread)
+    _, base, project, _ = load_profiles(store, client, thread)
     config, _ = effective_settings(config, client, base, project)
     routing, skipped = route_prompt(store, config, client, thread, turn, root, prompt)
     route = routing["complexity"]
@@ -521,19 +622,16 @@ def prompt_hook(store, config, client, event):
         route = "budget"
     delegated = route in {"focused", "complex"}
     store.set_prompt_gate(thread, turn, delegated, client=client, route=route, skipped=skipped)
-    scope = next_scope(root, base, project)
-    return hook_context(client, thread, turn, route, routing, scope)
+    return hook_context(client, thread, turn, route, routing)
 
 
-def hook_context(client, thread, turn, route, routing, scope):
+def hook_context(client, thread, turn, route, routing):
     context = f"Task delegation route {route}. Main-thread memory key {thread}. Turn {turn}. "
     if route == "budget":
         context += "Model limit reached or usage unknown. Reconcile active workers and continue locally without model calls."
         return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}
     context += "For steering on active work, reconcile workers and call task_delegation revise with the task ID, revision and turn."
     if route in {"focused", "complex", "unavailable"}:
-        if scope:
-            context += f" Optional setup for {client}: inspect task_delegation setup, then apply {scope} scope if needed."
         native = "Claude subagent" if client == "claude" else "Codex agent"
         context += f" Use each step's agent hint only if it matches an available {native} type and scope."
         hypothesis = routing["hypothesis"].strip() or "Unknown. Locate the relevant code path and identify the cheapest useful check."

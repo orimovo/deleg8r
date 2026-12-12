@@ -2,6 +2,7 @@
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import shlex
@@ -13,7 +14,7 @@ import unittest
 
 from unittest.mock import patch
 
-from delegate import apply_plan_rules, call_tool, dispatch, prompt_hook, thread_key
+from delegate import apply_plan_rules, call_tool, dispatch, portable_profile, prompt_hook, thread_key
 from store import Store
 
 
@@ -132,13 +133,14 @@ class DelegationFlow(unittest.TestCase):
     def verify_setup(self, tool, client, log):
         initial = tool("setup")
         self.assertEqual(initial["client"], client)
-        self.assertEqual(initial["next_scope"], "client")
+        self.assertIsNone(initial["next_scope"])
+        self.assertEqual(initial["limits"]["parallel"], 2)
         self.assertEqual(initial["project_root"], str(log.parent.resolve()))
-        self.assertIn("error", tool("setup", action="apply", scope="project"))
+        self.assertEqual(initial["client_profile"], {"version": 1})
         self.assertIn("error", tool("setup", action="apply", scope="client", models={"focused": "--flag"}))
         base = tool("setup", action="apply", scope="client", parallel=2,
                     agents={"implementer": "native-dev"}, models={"complex": "fixture-advanced"})
-        self.assertEqual(base["next_scope"], "project")
+        self.assertIsNone(base["next_scope"])
         self.assertEqual(base["models"]["complex"], "fixture-advanced")
         self.assertIn("error", tool("setup", action="apply", scope="project", models={"triage": "wrong"}))
         project = tool("setup", action="apply", scope="project", parallel=1, agents={"implementer": "test-dev"})
@@ -295,44 +297,114 @@ class RoutingTests(unittest.TestCase):
             self.assertNotIn("Optional setup", output["hookSpecificOutput"]["additionalContext"])
             self.assertEqual(ask.call_args.args[0]["codex"]["triage"]["model"], "custom")
             self.assertEqual(config["codex"]["triage"]["model"], "default")
-            self.assertIsNone(profile("claude")["client_profile"])
+            self.assertEqual(profile("claude")["client_profile"], {"version": 1})
             with tempfile.TemporaryDirectory() as other:
                 prompt_hook(self.store, config, "codex", {**event, "cwd": other})
                 self.assertEqual(ask.call_count, 3)
-                self.assertEqual(profile()["next_scope"], "project")
+                self.assertIsNone(profile()["next_scope"])
                 self.assertEqual(profile()["limits"]["parallel"], 2)
                 self.assertEqual(profile()["models"]["triage"], "custom")
             prompt_hook(self.store, config, "codex", event)
             self.assertEqual(profile()["limits"]["parallel"], 1)
             self.assertEqual(ask.call_count, 3)
 
-    def test_setup_hint_does_not_apply_profiles(self):
-        root = self.path.parent
-        (root / ".git").mkdir()
-        (root / ".git" / "HEAD").touch()
+    def project_prompt(self, root, client="codex"):
         event = {"hook_event_name": "UserPromptSubmit", "session_id": "session",
-                 "prompt": "Investigate", "cwd": str(root)}
-        args = {"thread": self.thread}
-        def submit():
-            return prompt_hook(self.store, self.config, "codex", event)["hookSpecificOutput"]["additionalContext"]
+                 "prompt": "Hi", "cwd": str(root)}
+        with patch("delegate.ask") as ask:
+            prompt_hook(self.store, self.config, client, event)
+            ask.assert_not_called()
+        return call_tool(self.store, self.config, client, "setup", {"thread": thread_key(client, "session")})
 
-        with patch("delegate.ask", side_effect=self.classify):
-            self.assertIn("apply client scope", submit())
-            self.assertEqual(self.store.profiles("codex", self.thread), (str(root.resolve()), None, None))
-            call_tool(self.store, self.config, "codex", "setup", dict(args, action="apply", scope="client"))
-            self.assertIn("apply project scope", submit())
-            with self.assertRaisesRegex(ValueError, "native agent"):
-                call_tool(self.store, self.config, "codex", "setup",
-                          dict(args, action="apply", scope="project", agents={"explorer": "bad name"}))
-            self.assertIsNone(self.store.profiles("codex", self.thread)[2])
-            call_tool(self.store, self.config, "codex", "setup",
-                      dict(args, action="apply", scope="project", parallel=1))
-            self.assertNotIn("Optional setup", submit())
-        reopened = Store(self.path)
-        self.addCleanup(reopened.db.close)
-        profile = call_tool(reopened, self.config, "codex", "setup", args)
-        self.assertEqual(profile["project_profile"]["parallel"], 1)
-        self.assertFalse((root / ".deleg8r").exists())
+    def test_automatic_setup_and_portability(self):
+        root = self.path.parent
+        for marker in ("pyproject.toml", "pytest.ini", "AGENTS.md", "package.json"):
+            (root / marker).write_text("private file contents")
+        self.store.remember(self.thread, "key", "fact", "private memory")
+        self.store.save_profile("codex", "", {"models": {"focused": "private-model"}})
+        initial = self.project_prompt(root)
+        path = root / ".deleg8r/config.json"
+        data = json.loads(path.read_text())
+        self.assertEqual(data["detected"]["stack"], ["Node", "Python"])
+        self.assertEqual(data["detected"]["tests"], ["pytest"])
+        self.assertEqual(data["detected"]["conventions"], ["AGENTS.md"])
+        self.assertEqual(initial["project_profile"], data["detected"])
+        self.assertEqual(initial["client_profile"]["models"]["focused"], "private-model")
+        inode = path.stat().st_ino
+        with patch("delegate.detect_project", side_effect=AssertionError("unexpected scan")):
+            self.assertEqual(self.project_prompt(root), initial)
+        self.assertEqual(path.stat().st_ino, inode)
+        for client, role in (("codex", "dev"), ("claude", "builder")):
+            self.project_prompt(root, client)
+            call_tool(self.store, self.config, client, "setup", {
+                "thread": thread_key(client, "session"), "scope": "project", "action": "apply",
+                "agents": {"implementer": role},
+            })
+        raw = path.read_text()
+        for private in ("private", str(root), self.thread, "usage", "models"):
+            self.assertNotIn(private, raw)
+        other = Store(root / "other.db")
+        self.addCleanup(other.db.close)
+        other.bind_project("codex", self.thread, str(root))
+        profile = call_tool(other, self.config, "codex", "setup", {"thread": self.thread})
+        self.assertEqual(profile["agents"], {"implementer": "dev"})
+        call_tool(other, self.config, "codex", "setup", {
+            "thread": self.thread, "action": "reset", "scope": "project"})
+        self.assertEqual(self.project_prompt(root, "claude")["agents"], {"implementer": "builder"})
+
+    def test_simultaneous_client_writes_keep_both_profiles(self):
+        root = self.path.parent
+        clients = {"claude": {"parallel": 2}, "codex": {"parallel": 1}}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writes = [pool.submit(portable_profile, root, name, settings)
+                      for _ in range(10) for name, settings in clients.items()]
+            for write in writes:
+                write.result()
+        saved = json.loads((root / ".deleg8r/config.json").read_text())
+        self.assertEqual(saved["clients"], clients)
+
+    def test_framework_hints_are_labels_only(self):
+        root = self.path.parent
+        (root / "test_demo.py").write_text("import unittest\n# private")
+        (root / "package.json").write_text('{"devDependencies":{"vitest":"private"}}')
+        (root / "pubspec.yaml").write_text("flutter:\n  sdk: flutter")
+        profile = self.project_prompt(root)["project_profile"]
+        self.assertEqual(profile["tests"], ["Vitest", "unittest"])
+        self.assertEqual(profile["stack"], ["Dart", "Flutter", "Node", "Python"])
+        self.assertNotIn("private", (root / ".deleg8r/config.json").read_text())
+
+    def test_legacy_project_upgrade_preserves_customization(self):
+        root = self.path.parent
+        path = root / ".deleg8r/config.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"version": 0, "clients": {"codex": {"parallel": 1}}}))
+        self.store.save_profile("codex", str(root), {"agents": {"reviewer": "local-review"}})
+        result = self.project_prompt(root)
+        self.assertEqual(result["agents"]["reviewer"], "local-review")
+        self.assertEqual(result["project_profile"]["parallel"], 1)
+        self.assertNotIn("local-review", path.read_text())
+        self.assertEqual(json.loads(path.read_text())["version"], 1)
+
+    def test_unsafe_or_unknown_project_config_is_preserved(self):
+        root = self.path.parent
+        path = root / ".deleg8r/config.json"
+        path.parent.mkdir()
+        for raw in ("invalid", '{"version":2}', '{"clients":{"codex":{"models":{}}}}',
+                    '{"clients":{"codex":{"agents":{"implementer":"invalid agent"}}}}', " " * 33000):
+            path.write_text(raw)
+            self.assertTrue(self.project_prompt(root)["warning"])
+            self.assertEqual(path.read_text(), raw)
+        path.unlink()
+        target = root / "private"
+        target.write_text("{}")
+        path.symlink_to(target)
+        self.assertTrue(self.project_prompt(root)["warning"])
+        self.assertEqual(target.read_text(), "{}")
+        path.unlink()
+        path.parent.rmdir()
+        path.parent.symlink_to(root, target_is_directory=True)
+        self.assertTrue(self.project_prompt(root)["warning"])
+        self.assertFalse((root / "config.json").exists())
 
     def test_path_validation_and_role_assignment(self):
         step = {"id": "edit", "brief": "Change", "mode": "write", "paths": [], "needs": []}

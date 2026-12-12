@@ -86,19 +86,39 @@ Merge the two snippets for each client into the project files named in the outpu
 
 Default model names, effort and deadlines are in [models.json](models.json). For manual setup, generate both snippets with `--models /absolute/path/models.json` to use an override. The adapter reuses the signed-in CLI. A triage timeout leaves the host free to choose its route. Claude gets a configured output-token ceiling. Codex triage uses short input, low effort, a small structured response and a deadline.
 
-## Configure the host and project from a chat
+## Automatic client and project setup
 
-Once the MCP is connected, ask Claude Code or Codex to call `task_delegation.setup` with the thread key from the hook. The CLI command `deleg8r setup` handles registration. The MCP tool tunes an existing connection without launching a model, running project commands or changing client files.
+After registration, the first prompt initializes the active Claude Code or Codex profile locally. The hook reads the registered client's model tiers and limits. It defaults to two simultaneous workers unless you set a client or model-file limit. Setup uses no model calls, runs no project commands and does not require the agent to call a tool. Native agents still control dispatch and permissions.
 
-1. Inspect with `{"thread":"<memory key>"}`. Check the detected client, project root, effective tier models, worker mappings, limits and `next_scope`. The registration's `--client` selects the adapter. The tool cannot see your account entitlement or enumerate native workers.
-2. Apply the client profile first. For example, if the host advertises a read-only worker named `explorer`, call `{"thread":"<memory key>","action":"apply","scope":"client","agents":{"explorer":"explorer"},"parallel":2}`. Map any of `explorer`, `reviewer`, `implementer` and `test-writer` to confirmed native types. An optional `models` object overrides selected `triage`, `focused` or `complex` model IDs for this client. Omit it to inherit the models file. Confirm availability before overriding a model. A client profile applies to all of that client's projects in this database.
-3. Verify the root, then apply `{"thread":"<memory key>","action":"apply","scope":"project","parallel":1}`. The hook uses its absolute working directory and finds the nearest Git repository or worktree, falling back to the directory itself. Project setup checks a fixed list of filenames for guidance, build and test markers. The planner receives matching names without file contents or the root path. Project worker mappings override individual client mappings. The lowest configured parallel limit wins. Project scope cannot change models or raise budgets.
+The hook locates the nearest Git root or worktree using the working directory supplied by the client. Outside Git it uses that directory. The first visit creates **`.deleg8r/config.json`**. You can commit it to share project preferences or ignore it locally. Without a working directory, or when the directory is your home or the filesystem root, only the client profile applies.
 
-The prompt hook suggests setup when a profile is missing on a delegated request or when triage is unavailable. The suggestion leaves profiles unchanged. Only an explicit `apply` saves a profile. The default database is `~/.local/share/deleg8r/state.sqlite3` unless you override the data directory or database path. Deleg8r creates no `.deleg8r` directory in your project.
+Discovery checks common manifests, guidance files, test directories and build conventions. It samples up to 16 KiB each from selected root manifests and up to three root Python test files. These heuristics can miss nested packages and custom test commands. The file stores recognized labels and filenames alongside explicit project preferences. The planner receives detected hints without source contents or absolute paths.
 
-`deleg8r update` preserves profiles and skips both client registration and profile setup. After restarting the client, existing hooks load saved settings automatically. Run `deleg8r hook` if you need to connect a new client. Reapply the project profile to refresh its detected filenames.
+For example, this portable config limits Codex to one worker and maps Claude review work to an available agent named `reviewer`. Deleg8r fills in the missing `detected` section on first use.
 
-Settings take effect on the next call or prompt. Existing plans keep their worker hints until revised. Apply replaces the selected scope, so include settings you want to retain. Use `{"thread":"<memory key>","action":"reset","scope":"project"}` to remove that override, or select `client` to reset only the client defaults. Other projects and hosts retain their profiles. If no working directory is available, client setup still works. Setup is optional.
+```json
+{
+  "version": 1,
+  "clients": {
+    "codex": {"parallel": 1},
+    "claude": {"agents": {"reviewer": "reviewer"}}
+  }
+}
+```
+
+Client model IDs, private defaults, project roots, task evidence, usage and memory stay in local SQLite, normally `~/.local/share/deleg8r/state.sqlite3`. Model-file overrides stay in their original file. Project preferences can narrow the worker limit and override worker mappings. They cannot select models, change token budgets or run commands.
+
+### Inspect or override settings
+
+Call the MCP `setup` tool with `{"thread":"<memory key>"}` to inspect the active project, profiles, limits, models and any configuration warning. The CLI command `deleg8r setup` connects clients. It is separate from the MCP tool.
+
+- Use `{"thread":"<memory key>","action":"apply","scope":"client","parallel":3}` to customize the private client profile. Optionally include `models` keyed by `triage`, `focused` or `complex`. Confirm model and agent availability with the host.
+- Use `{"thread":"<memory key>","action":"apply","scope":"project","parallel":1}` to save this client's portable settings and refresh detection. Both scopes accept `agents` keyed by `explorer`, `reviewer`, `implementer` or `test-writer`. Apply replaces the selected scope, so include all overrides you want to retain.
+- Use `{"thread":"<memory key>","action":"reset","scope":"project"}` to remove this client's project overrides and rescan. Resetting `client` restores automatic defaults. Existing plans keep their hints until revised.
+
+### Updates and migrations
+
+`deleg8r update` checks stored client profile versions without re-registering clients. Restart active clients after updating. Each project gets its version check on the next visit, so inactive checkouts remain untouched. Current files are reused. Older files gain missing defaults and refreshed detection while retaining client overrides. Existing SQLite project preferences stay private and take precedence until you explicitly apply or reset that project. Deleg8r leaves malformed, oversized, symlinked or newer configuration files untouched and reports a warning through `setup`.
 
 ## Usage and limits
 
@@ -117,7 +137,7 @@ To control overhead, add an optional `limits` object beside `triage`, `focused` 
 
 Calls and tokens default to unlimited. They cover deleg8r model attempts per client and thread, including failures. Set either to zero to disable new model calls. `thread_remaining` shows configured balances even on task queries. Token limits check measured usage before each call. A final call can exceed the threshold. An in-flight or unmeasured call leaves the token balance unknown and stops further model calls while that limit applies. The host can continue locally. Complex review still requires its model call. These controls cannot enforce provider account quotas or native worker spending.
 
-`parallel` limits running steps per task (1–4, default 4). Dispatch only the returned `ready` IDs and report each as running. Match the suggested `role` to an available native agent. Read steps use an explorer or reviewer, test-only writes use a test writer, and other writes use an implementer. The host controls dispatch and permissions. A role never expands path scope.
+`parallel` limits running steps per task (1–4, automatic default 2). Dispatch only the returned `ready` IDs and report each as running. Match the suggested `role` to an available native agent. Read steps use an explorer or reviewer, test-only writes use a test writer, and other writes use an implementer. The host controls dispatch and permissions. A role never expands path scope.
 
 ## How a request flows
 
