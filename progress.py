@@ -126,10 +126,7 @@ def launch(path, args):
         url = f"http://127.0.0.1:{http.server_port}/"
         if args.task:
             url += "#" + quote(args.task)
-        print(f"Deleg8r plans • {url}  (Ctrl+C to stop)", flush=True)
+        print(f"  Deleg8r plans  {url}  (Ctrl+C to stop)", flush=True)
         if not args.no_open:
             webbrowser.open(url)
-        try:
-            http.serve_forever()
-        except KeyboardInterrupt:
-            pass
+        http.serve_forever()

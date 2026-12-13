@@ -35,7 +35,7 @@ except ImportError:
 APP = "deleg8r"
 TEXTUAL_VERSION = "8.2.8"
 SERVER = "task_delegation"
-FILES = ("delegate.py", "models.py", "models.json", "store.py", "installer.py", "install.sh", "README.md", "progress.py", "plans.html")
+FILES = ("delegate.py", "models.py", "models.json", "store.py", "installer.py", "install.sh", "README.md", "progress.py", "plans.html", "clikit.py", "logos.json")
 
 
 def default_root():
@@ -44,7 +44,7 @@ def default_root():
 
 
 def default_bin():
-    return Path(os.environ.get("DELEG8R_BIN_DIR") or Path.home() / ".local" / "bin").expanduser().resolve()
+    return Path(os.environ.get("DELEG8R_BIN_DIR") or os.environ.get("XDG_BIN_HOME") or Path.home() / ".local" / "bin").expanduser().resolve()
 
 
 def atomic_text(path, content, mode=0o600):
@@ -155,7 +155,7 @@ def install_dashboard_packages(root):
         python = environment / "bin" / "python"
         vendor = staging / "packages"
         subprocess.run([str(python), "-m", "pip", "--disable-pip-version-check", "install", "--only-binary=:all:",
-                        "--target", str(vendor), f"textual=={TEXTUAL_VERSION}"], check=True)
+                        "--quiet", "--target", str(vendor), f"textual=={TEXTUAL_VERSION}"], check=True)
         subprocess.run([str(python), "-I", "-c",
                         "import sys; sys.path.insert(0, sys.argv[1]); "
                         "from textual.app import App; from textual.widgets import DataTable, TabbedContent",
@@ -163,12 +163,12 @@ def install_dashboard_packages(root):
         os.replace(vendor, packages)
 
 
-def recover_web_files(source):
+def recover_release_files(source):
     # Earlier install.sh versions unpack only the original seven files. The same
     # pinned archive remains in the private staging directory until we exit.
     import tarfile
 
-    missing = {name for name in ("progress.py", "plans.html") if not (source / name).exists()}
+    missing = {name for name in ("progress.py", "plans.html", "clikit.py", "logos.json") if not (source / name).exists()}
     archive = source / "source.tar.gz"
     if not missing or not archive.is_file():
         return
@@ -178,9 +178,25 @@ def recover_web_files(source):
             if path.is_absolute() or len(path.parts) != 2 or path.name not in missing:
                 continue
             if not member.isfile() or (source / path.name).exists():
-                raise ValueError("Invalid dashboard archive entry")
+                raise ValueError("Invalid release archive entry")
             with package.extractfile(member) as src, (source / path.name).open("xb") as dst:
                 shutil.copyfileobj(src, dst)
+
+
+def release_metadata(source, revision):
+    commit = read_json(source / "commit.json")
+    date = ((commit.get("committer") or {}).get("date") or "")[:10]
+    metadata = {}
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        metadata["date"] = date
+    tags = source / "tags.json"
+    if tags.is_file():
+        with contextlib.suppress(ValueError, KeyError, TypeError):
+            for tag in json.loads(tags.read_bytes()):
+                if tag["commit"]["sha"] == revision and re.fullmatch(r"v\d+\.\d+\.\d+", tag["name"]):
+                    metadata["version"] = tag["name"]
+                    break
+    return metadata
 
 
 def install_release(source, revision, root, bin_dir):
@@ -211,6 +227,8 @@ def install_release(source, revision, root, bin_dir):
                             raise ValueError(f"Invalid {name} in source revision {revision[:12]}") from error
                 read_json(staged / "models.json")
                 (staged / "revision").write_text(revision + "\n", encoding="utf-8")
+                metadata = release_metadata(source, revision)
+                (staged / "release.json").write_text(json.dumps(metadata), encoding="utf-8")
                 os.replace(staged, release)
         install_dashboard_packages(root)
         with tempfile.TemporaryDirectory(prefix=".switch-", dir=root) as directory:
@@ -371,14 +389,14 @@ def unhook(root, bin_dir, client):
                 subprocess.run(command, cwd=root, check=True)
                 changed = True
             if existing is not None and not matches_server(existing, launcher, name):
-                print(f"{name}: kept the existing MCP server owned by another installation.")
-            print(f"{name}: {'unhooked' if changed else 'no deleg8r registration to remove'}.")
+                print(f"  {name}: kept the existing MCP server owned by another installation.")
+            print(f"  {name}: {'unhooked' if changed else 'no deleg8r registration to remove'}.")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(f"{name}: {error}")
     if failures:
         raise ValueError("Unhook incomplete. " + " ".join(failures))
     if not found:
-        print("No supported client CLIs on PATH. Existing client settings were preserved.")
+        print("  No supported client CLIs on PATH. Existing client settings were preserved.")
 
 
 def setup(root, bin_dir, client):
@@ -398,35 +416,48 @@ def setup(root, bin_dir, client):
         else:
             configured.append(name)
     if configured:
-        print("Configured " + " and ".join(configured) + ". Restart the clients and review any hooks or approval prompts.")
+        print("  Configured " + " and ".join(configured) + ". Restart the clients and review any hooks or approval prompts.")
     if failures:
         raise ValueError("Setup incomplete. " + " ".join(failures) + ". Run deleg8r setup to retry.")
     if not configured:
-        print("Run deleg8r setup once Claude Code or Codex is on PATH.")
+        print("  Run deleg8r setup once Claude Code or Codex is on PATH.")
 
 
-def doctor(root, bin_dir, release, client, live):
+def doctor(root, bin_dir, release, client, live, terminal, as_json):
+    checks = []
     healthy = True
 
     def check(label, ready, detail=""):
         nonlocal healthy
         healthy = healthy and ready
-        print(f"{'OK' if ready else 'FAIL'} {label}" + (f" ({detail})" if detail else ""))
+        checks.append(dict(label=label, ok=ready, detail=detail))
+        if not as_json:
+            mark = terminal.mark("ok" if ready else "danger")
+            print(f"  {mark} {label}" + (f" ({terminal_text(detail)})" if detail else ""))
 
-    verify_sqlite()
-    check("Python and SQLite FTS5", True, sys.version.split()[0])
+    try:
+        verify_sqlite()
+    except ValueError as error:
+        check("Python and SQLite FTS5", False, str(error))
+    else:
+        check("Python and SQLite FTS5", True, sys.version.split()[0])
     check("curl", bool(shutil.which("curl")))
     db = root / "state.sqlite3"
     writable = os.access(root, os.W_OK | os.X_OK) and (not db.exists() or os.access(db, os.W_OK))
     check("state directory", writable, str(root))
     override = root / "models.json"
     model_path = override if override.is_file() else release / "models.json"
-    config = read_json(model_path)
+    try:
+        config = read_json(model_path)
+    except (OSError, ValueError) as error:
+        check("Model configuration", False, str(error))
+        config = {}
     found = False
     for name in client_names(client):
         binary = shutil.which(name)
         if not binary and client == "auto":
-            print(f"SKIP {name} (CLI not on PATH)")
+            if not as_json:
+                print(f"  ! Skipping {name} (CLI not on PATH)")
             continue
         found = True
         check(f"{name} CLI", bool(binary), binary or "missing")
@@ -475,8 +506,13 @@ def doctor(root, bin_dir, release, client, live):
             check(f"{name} diagnostics", False, str(error))
     if not found:
         check("supported coding client", False, "install Claude Code or Codex")
+    if as_json:
+        print(json.dumps(dict(healthy=healthy, checks=checks)))
+        return healthy
+    if not healthy:
+        print("  ! Check client login and run deleg8r hook to repair missing registrations.")
     if shutil.which("codex") and client in ("auto", "codex"):
-        print("Confirm Codex hook trust in /hooks or the desktop hook settings.")
+        print("  Confirm Codex hook trust in /hooks or the desktop hook settings.")
     return healthy
 
 
@@ -485,7 +521,7 @@ def terminal_text(value):
 
 
 def chart(title, counts):
-    print(f"\n{title}")
+    print(f"\n  {title}")
     if not counts:
         print("  No activity")
         return
@@ -564,13 +600,11 @@ def terminal_dashboard(view, *args):
         curses.wrapper(view, *args)
     except curses.error:
         return False
-    except KeyboardInterrupt:
-        pass
     return True
 
 
 def dashboard_colors():
-    if not curses.has_colors():
+    if "NO_COLOR" in os.environ or not curses.has_colors():
         return curses.A_BOLD, curses.A_NORMAL, curses.A_BOLD, curses.A_NORMAL
     curses.start_color()
     background = curses.COLOR_BLACK
@@ -579,7 +613,12 @@ def dashboard_colors():
         background = -1
     except curses.error:
         pass
-    for number, color in enumerate((curses.COLOR_CYAN, curses.COLOR_BLUE, curses.COLOR_GREEN, curses.COLOR_YELLOW), 1):
+    from clikit import PALETTE, xterm_index
+    colours = (curses.COLOR_CYAN, curses.COLOR_BLUE, curses.COLOR_GREEN, curses.COLOR_YELLOW)
+    if curses.COLORS >= 256:
+        colours = [xterm_index(PALETTE[token])
+                   for token in ("accent", "select", "ok", "warn")]
+    for number, color in enumerate(colours, 1):
         curses.init_pair(number, color, background)
     return tuple(curses.color_pair(number) | curses.A_BOLD for number in range(1, 5))
 
@@ -642,11 +681,14 @@ def stats_dashboard(screen, path):
             total, charts = activity_counts(path)
 
 
-def stats(path, plain=False):
+def stats(path, plain=False, as_json=False):
     if not plain and terminal_dashboard(stats_dashboard, path):
         return
     total, charts = activity_counts(path)
-    print(f"Deleg8r activity ({total} tasks)")
+    if as_json:
+        print(json.dumps(dict(tasks=total, charts=dict(charts))))
+        return
+    print(f"  Deleg8r activity ({total} tasks)")
     for title, counts in charts:
         chart(title, counts)
 
@@ -659,7 +701,7 @@ def print_event(event):
     if event["step_id"]:
         agent = event["agent_name"] or "unreported"
         parts.extend((event["step_id"], f"agent={agent}"))
-    print("  ".join(map(terminal_text, parts)), flush=True)
+    print("  " + "  ".join(map(terminal_text, parts)), flush=True)
 
 
 def recent_events(db, tail, cursor):
@@ -876,22 +918,22 @@ def textual_graph(store, task_id=None, prompt_id=None, *, thread=None, path=None
 
     class NodeGraphApp(App[bool]):
         CSS = """
-        Screen { background: #101722; }
-        #graph-heading { height: 2; padding: 0 1; color: #84e6d5; text-style: bold; }
+        Screen { background: $background; }
+        #graph-heading { height: 2; padding: 0 1; color: #0fd0ff; text-style: bold; }
         ScrollableContainer { height: 1fr; overflow: auto auto; }
         #graph-canvas { layers: edges nodes; }
-        #graph-edges { layer: edges; position: absolute; color: #678cb0; }
+        #graph-edges { layer: edges; position: absolute; color: #6b73a3; }
         .graph-node { layer: nodes; position: absolute; width: 22; height: 5;
-                      padding: 0 1; border: round #546d8c; background: #1b2839; color: #e3eefb; }
-        .graph-node.selected { border: round #66f4cc; background: #24394a; }
+                      padding: 0 1; border: round #6b73a3; background: $surface; color: #ffffff; }
+        .graph-node.selected { border: round #0fd0ff; background: #5327fa; }
         Footer { dock: bottom; height: 1; }
         TabbedContent { height: 1fr; }
         TabbedContent > ContentSwitcher { height: 1fr; }
         TabPane { height: 1fr; }
         #dashboard-timeline { height: 1fr; }
-        #dashboard-hint { height: 1; padding: 0 1; color: #84e6d5; }
+        #dashboard-hint { height: 1; padding: 0 1; color: #0fd0ff; }
         #dashboard-stats { width: auto; height: auto; padding: 1 2; }
-        #dashboard-graph-title { height: 1; padding: 0 1; color: #84e6d5; }
+        #dashboard-graph-title { height: 1; padding: 0 1; color: #0fd0ff; }
         """
         BINDINGS = [
             Binding("left", "move(-1, 0)", show=False, priority=True),
@@ -1205,9 +1247,7 @@ def monitor_dashboard(screen, store, tail, task_id=None, canvas=False):
             selected_id = filtered[index]["id"]
 
 
-def monitor(path, tail, once, plain=False, task_id=None, classic=False):
-    if not 0 <= tail <= 1000:
-        raise ValueError("--tail must be between 0 and 1000")
+def monitor(path, tail, once, plain=False, task_id=None, classic=False, as_json=False):
     store = Store(path)
     with contextlib.closing(store.db) as db:
         if not once and not plain:
@@ -1227,8 +1267,6 @@ def monitor(path, tail, once, plain=False, task_id=None, classic=False):
                             break
                         try:
                             selected = curses.wrapper(monitor_dashboard, store, tail, None, True)
-                        except KeyboardInterrupt:
-                            return
                         except curses.error:
                             break
                         if not selected:
@@ -1236,14 +1274,18 @@ def monitor(path, tail, once, plain=False, task_id=None, classic=False):
             if terminal_dashboard(monitor_dashboard, store, tail, task_id):
                 return
         if task_id:
-            print("\n".join(map(terminal_text, task_graph(store, task_id))))
+            print(json.dumps(store.export_task(task_id)) if as_json else
+                  "\n".join("  " + terminal_text(line) for line in task_graph(store, task_id)))
             return
         recent, cursor = recent_events(db, tail, 0)
+        if as_json:
+            print(json.dumps([dict(event) for event in recent]))
+            return
         for event in recent:
             print_event(event)
         if once:
             return
-        print("Watching Deleg8r activity. Press Ctrl-C to stop.", flush=True)
+        print("  Watching Deleg8r activity. Press Ctrl-C to stop.", flush=True)
         try:
             while True:
                 batch = db.execute(
@@ -1255,7 +1297,7 @@ def monitor(path, tail, once, plain=False, task_id=None, classic=False):
                 if len(batch) < 200:
                     time.sleep(0.5)
         except KeyboardInterrupt:
-            pass
+            sys.exit(130)
 
 
 SESSION_VARS = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID"}
@@ -1276,10 +1318,10 @@ def show_chats(rows, output):
     print("  CLIENT  LAST ACTIVE       PROMPTS TASKS  CHAT KEY                          PROJECT", file=output)
     for row in rows:
         stamp = datetime.fromtimestamp(row["updated"]).strftime("%Y-%m-%d %H:%M") if row["updated"] else "unknown"
-        print(f"{'*' if row['current'] else ' '} {row['client']:7} {stamp:16} {row['prompts']:7} "
+        print(f"  {'*' if row['current'] else ' '} {row['client']:7} {stamp:16} {row['prompts']:7} "
               f"{row['tasks']:5}  {terminal_text(row['thread']):32}  {terminal_text(row['root'])}", file=output)
     if not rows:
-        print("No matching chats.", file=output)
+        print("  No matching chats.", file=output)
 
 
 def resolve_chat(store, key, client):
@@ -1376,20 +1418,45 @@ def transcript(store, thread, client, for_llm=False, limit=100):
     return {**report, "truncated": len(rows) > limit, "events": events}
 
 
-def main():
-    if sys.version_info < (3, 9):
-        raise ValueError("Python 3.9 or newer is required")
-    parser = argparse.ArgumentParser(prog=APP, description=__doc__)
+class CommandParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        # Python 3.14 otherwise injects argparse's own colours into help.
+        if sys.version_info >= (3, 14):
+            kwargs["color"] = False
+        super().__init__(*args, **kwargs)
+
+    def format_help(self):
+        return "".join("  " + line if line.strip() else line
+                       for line in super().format_help().splitlines(keepends=True))
+
+
+def parse_command():
+    parser = CommandParser(prog=APP, description="Local task delegation for Claude Code and Codex.",
+                           epilog="Run deleg8r in a terminal to open the menu.")
     parser.add_argument("--root", type=Path, default=default_root())
     parser.add_argument("--bin-dir", type=Path, default=default_bin())
-    commands = parser.add_subparsers(dest="action", required=True)
+
+    def common(command):
+        default = argparse.SUPPRESS if command is not parser else False
+        for flag, help_text in (("--plain", "Disable prompts, colour and interactive views"),
+                                ("--no-color", "Disable colour only"),
+                                ("--yes", "Accept safe defaults")):
+            command.add_argument(flag, action="store_true", default=default, help=help_text)
+
+    common(parser)
+    parser.add_argument("--json", action="store_true", help="Request a machine-readable report")
+    commands = parser.add_subparsers(dest="action", metavar="COMMAND")
     install = commands.add_parser("_install")
     install.add_argument("--source", required=True, type=Path)
     install.add_argument("--revision")
     install.add_argument("--no-setup", action="store_true")
     install.add_argument("--update", action="store_true")
-    commands.add_parser("update", help="Install the latest version from GitHub")
-    commands.add_parser("version", help="Show the installed source revision")
+    update = commands.add_parser("update", help="Install the latest version from GitHub")
+    for action in (install, update):
+        action.add_argument("--add-path", action="store_true", help="Add the launcher to shell startup files")
+    commands.add_parser("about", help="Show deleg8r and installation details")
+    version = commands.add_parser("version", help="Show the installed source revision")
+    version.add_argument("--short", action="store_true", help="Always print one line")
     measure = commands.add_parser("measure", help="Read worker CLI output from stdin and print report-ready token counters")
     measure.add_argument("--client", required=True, choices=("codex", "claude"))
     target = measure.add_argument_group("Record cumulative usage for a running worker (supply all five options)")
@@ -1407,7 +1474,6 @@ def main():
     chats = commands.add_parser("chats", aliases=["index"], help="Find chats by project or key")
     chats.add_argument("search", nargs="?", default="")
     chats.add_argument("--here", action="store_true", help="Only chats for this project")
-    chats.add_argument("--json", action="store_true", help="Print machine-readable chat metadata")
     chat = commands.add_parser("chat", help="Print the current chat key")
     for command in (usage, trace, dashboard, chat, chats):
         if command is not chats:
@@ -1425,7 +1491,6 @@ def main():
     watch = commands.add_parser("monitor", help="Watch delegation events and agent handoffs")
     for view in (statistics, watch):
         view.add_argument("--db", type=Path, help="Use a project-specific delegation database")
-        view.add_argument("--plain", action="store_true", help="Use plain-text output in a terminal")
     watch.add_argument("--tail", type=int, default=20, help="Recent events to show before following (default: 20)")
     watch.add_argument("--classic", action="store_true", help="Use the classic terminal graph")
     watch.add_argument("--task", help="Open the dependency graph for this task ID")
@@ -1447,41 +1512,99 @@ def main():
     for action in ("serve", "pre-tool"):
         sub = commands.add_parser(action)
         sub.add_argument("--client", required=True, choices=("claude", "codex"))
+    reports = {"version", "about", "chat", "chats", "index", "usage", "measure", "transcript",
+               "dashboard", "stats", "monitor", "doctor", "export"}
+    # Aliases share their parser with the original command.
+    for command in dict.fromkeys(commands.choices.values()):
+        common(command)
+    for command in {commands.choices[name] for name in reports}:
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                             help="Print a machine-readable report")
     args = parser.parse_args()
+    if args.json and args.action not in reports:
+        parser.error("--json requires a reporting command")
+    return parser, args
+
+
+def main():
+    if sys.version_info < (3, 9):
+        raise ValueError("Python 3.9 or newer is required")
+    parser, args = parse_command()
+    if args.action == "_install":
+        # Old bootstrappers only extract the files they know about.
+        recover_release_files(args.source)
+    from clikit import Terminal
+    terminal = Terminal(args)
+    if args.no_color or args.plain:
+        os.environ["NO_COLOR"] = "1"
+        os.environ.pop("FORCE_COLOR", None)
+    args.plain = args.plain or args.json or not terminal.interactive
     root, bin_dir = args.root, args.bin_dir
     if args.action in {"dashboard", "monitor"}:
         packages = dashboard_packages(root)
         if packages.is_dir():
             sys.path.insert(0, str(packages))
     release = Path(__file__).resolve().parent
+    if args.action in (None, "about", "version"):
+        if not args.action and args.plain:
+            parser.print_help()
+            return
+        revision_file = release / "revision"
+        revision = revision_file.read_text(encoding="utf-8").strip() if revision_file.exists() else None
+        metadata = read_json(release / "release.json") if revision else {}
+        version = metadata.get("version") or (revision[:12] if revision else "dev")
+        date = metadata.get("date")
+        if not args.action:
+            prefix = [sys.executable, str(release / "installer.py"), "--root", str(root), "--bin-dir", str(bin_dir)]
+            status = "Local activity available" if (root / "state.sqlite3").is_file() else "No local activity yet"
+            sys.exit(terminal.menu(prefix, version, status))
+        if args.json:
+            print(json.dumps(dict(name=APP, version=version, revision=revision, date=date, root=str(root))))
+        elif args.action == "version" and (args.short or args.plain):
+            details = [revision[:12]] if metadata.get("version") else []
+            if date:
+                details.append(date)
+            print(f"{APP} {version}" + (f" [{', '.join(details)}]" if details else ""))
+        else:
+            facts = {"Revision": revision or "source checkout", "Data": terminal_text(str(root)),
+                     "Python": sys.version.split()[0]}
+            if date:
+                facts["Committed"] = date
+            print("\n".join(terminal.header(version, "Local task delegation for Claude Code and Codex",
+                                             shutil.get_terminal_size().columns, facts)))
+        return
     if args.action == "_install":
         revision = args.revision
         if revision is None:
             # An installed older version updates by cloning the repository.
             revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.source, text=True).strip()
-        if args.update:
-            recover_web_files(args.source)
-        revision = install_release(args.source, revision, root, bin_dir)
+        with terminal.waiting("Installing deleg8r"):
+            revision = install_release(args.source, revision, root, bin_dir)
         launcher = bin_dir / APP
-        print(f"{'Updated' if args.update else 'Installed'} deleg8r {revision[:12]} at {launcher}", flush=True)
-        try:
-            configure_shell_path(bin_dir)
-        except (OSError, ValueError) as error:
-            print(f"deleg8r: {error}. Add {bin_dir} to PATH or run {launcher} directly.", file=sys.stderr)
-        else:
-            if not shutil.which(APP):
-                print("Open a new terminal to use deleg8r from PATH.")
+        print(f"  {'Updated' if args.update else 'Installed'} deleg8r {revision[:12]} at {launcher}", flush=True)
+        if str(bin_dir) not in os.get_exec_path():
+            print(f"  ! {bin_dir} is missing from PATH.")
+            add = args.add_path
+            if not add and terminal.interactive and not args.yes:
+                add = input("  Add it to your shell startup files? [y/N] ").strip().lower() in ("y", "yes")
+            if add:
+                configure_shell_path(bin_dir)
+                print("  Open a new terminal to use deleg8r from PATH.")
+            else:
+                print(f"  Run {shlex.quote(str(launcher))} update --add-path to configure your shell.")
         if args.update and (root / "state.sqlite3").is_file():
             store = Store(root / "state.sqlite3")
             with contextlib.closing(store.db):
                 store.upgrade_clients()
-            print("Checked client profiles. Project settings will be checked on next use.")
+            print("  Checked client profiles. Project settings will be checked on next use.")
         if not args.no_setup:
             setup(root, bin_dir, "auto")
     elif args.action == "update":
         env = dict(os.environ, DELEG8R_INSTALL_DIR=str(root), DELEG8R_BIN_DIR=str(bin_dir),
                    DELEG8R_PYTHON=sys.executable)
-        os.execve("/bin/sh", ["sh", str(release / "install.sh"), "--update", "--no-setup"], env)
+        flags = [flag for flag in ("--add-path", "--plain", "--yes", "--no-color")
+                 if getattr(args, flag[2:].replace("-", "_"))]
+        os.execve("/bin/sh", ["sh", str(release / "install.sh"), "--update", "--no-setup", *flags], env)
     elif args.action in ("measure", "usage", "transcript", "dashboard", "chat", "chats", "index"):
         if args.action == "measure":
             fields = (args.chat, args.task, args.revision, args.step, args.agent_name)
@@ -1489,7 +1612,7 @@ def main():
                 print(json.dumps(worker_tokens(args.client, sys.stdin)))
                 return
             if not all(fields):
-                measure.error("Recording usage requires --chat, --task, --revision, --step and --agent-name")
+                parser.error("Recording usage requires --chat, --task, --revision, --step and --agent-name")
             counts = worker_tokens(args.client, sys.stdin)
             validate(counts, WORKER_USAGE, "usage")
         database = args.db.expanduser() if args.db else root / "state.sqlite3"
@@ -1515,11 +1638,20 @@ def main():
                 print(json.dumps(counts))
                 return
             if args.action == "chat":
-                print(args.chat)
+                print(json.dumps(dict(chat=args.chat, client=args.client)) if args.json else args.chat)
                 return
             if args.action == "dashboard":
                 if len({row["client"] for row in store.chat_index() if row["thread"] == args.chat}) > 1:
                     raise ValueError("Shared key across clients. Use usage --client for isolated results.")
+                if args.plain:
+                    total, charts = activity_counts(database, args.chat)
+                    if args.json:
+                        print(json.dumps(dict(chat=args.chat, tasks=total, charts=dict(charts))))
+                    else:
+                        print(f"  {terminal_text(args.chat)} ({total} tasks)")
+                        for title, counts in charts:
+                            chart(title, counts)
+                    return
                 try:
                     app = textual_graph(store, thread=args.chat, path=database)
                 except ImportError as error:
@@ -1537,8 +1669,6 @@ def main():
                 data = store.usage_summary(args.chat, args.client, args.task)
             print(json.dumps(data, separators=(",", ":")) if getattr(args, "for_llm", False)
                   else json.dumps(data, indent=2))
-    elif args.action == "version":
-        print((release / "revision").read_text(encoding="utf-8").strip())
     elif args.action == "web":
         from progress import launch
         if args.token is not None and (not args.token.strip() or not args.token.isascii()
@@ -1554,9 +1684,11 @@ def main():
     elif args.action in ("stats", "monitor"):
         database = args.db.expanduser() if args.db else root / "state.sqlite3"
         if args.action == "stats":
-            stats(database, args.plain)
+            stats(database, args.plain, args.json)
         else:
-            monitor(database, args.tail, args.once, args.plain, args.task, args.classic)
+            if not 0 <= args.tail <= 1000:
+                parser.error("--tail must be between 0 and 1000")
+            monitor(database, args.tail, args.once, args.plain, args.task, args.classic, args.json)
     elif args.action == "export":
         database = args.db.expanduser() if args.db else root / "state.sqlite3"
         store = Store(database)
@@ -1569,7 +1701,7 @@ def main():
     elif args.action == "unhook":
         unhook(root, bin_dir, args.target or "auto")
     elif args.action == "doctor":
-        sys.exit(0 if doctor(root, bin_dir, release, args.target or "auto", args.live) else 1)
+        sys.exit(0 if doctor(root, bin_dir, release, args.target or "auto", args.live, terminal, args.json) else 1)
     else:
         command = [sys.executable, str(release / "delegate.py"), args.action,
                    "--client", args.client, "--db", str(root / "state.sqlite3")]
@@ -1585,6 +1717,8 @@ if __name__ == "__main__":
     os.umask(0o077)
     try:
         main()
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(130)
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
-        print(f"deleg8r: {exc}", file=sys.stderr)
+        print(f"  deleg8r: {exc}", file=sys.stderr)
         sys.exit(1)
