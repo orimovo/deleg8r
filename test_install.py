@@ -49,7 +49,8 @@ class InstallTest(unittest.TestCase):
         self.env = dict(
             os.environ, HOME=str(home), CODEX_HOME=str(self.codex), CLAUDE_CONFIG_DIR=str(self.claude),
             XDG_CACHE_HOME=str(home / "cache"), XDG_CONFIG_HOME=str(home / "config"),
-            DELEG8R_REVISION_URL=self.revision_file.as_uri(), DELEG8R_ARCHIVE_BASE=self.archives.as_uri(),
+            DELEG8R_COMMIT_BASE=self.archives.as_uri() + "/commits",
+            DELEG8R_TREE_BASE=self.archives.as_uri() + "/trees", DELEG8R_REVISION_URL=self.revision_file.as_uri(), DELEG8R_ARCHIVE_BASE=self.archives.as_uri(),
             DELEG8R_INSTALL_DIR=str(self.state), DELEG8R_BIN_DIR=str(self.launcher.parent),
             DELEG8R_PYTHON=os.environ.get("DELEG8R_TEST_PYTHON", sys.executable), PYTHONDONTWRITEBYTECODE="1",
         )
@@ -68,23 +69,161 @@ class InstallTest(unittest.TestCase):
         with tarfile.open(self.archives / revision, "w:gz") as archive:
             for name in FILES:
                 archive.add(self.source / name, arcname=f"deleg8r-{revision}/{name}")
+        commits = self.archives / "commits"
+        commits.mkdir(exist_ok=True)
+        (commits / revision).write_text(json.dumps(dict(
+            sha=revision, tree=dict(sha=revision), verification=dict(verified=True, reason="valid"))))
+        trees = self.archives / "trees"
+        trees.mkdir(exist_ok=True)
+        entries = []
+        for name in FILES:
+            data = (self.source / name).read_bytes()
+            digest = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+            entries.append(dict(path=name, type="blob", sha=digest))
+        (trees / revision).write_text(json.dumps(dict(sha=revision, tree=entries)))
         self.revision_file.write_text(json.dumps({"sha": revision}))
         return revision
 
     def install(self, *flags):
         return self.run_command("sh", "-s", "--", *flags, input=(SOURCE / "install.sh").read_text())
 
+    def test_standard_reports_and_plain_output(self):
+        result = self.install("--no-setup", "--yes")
+        self.assertIn("--add-path", result.stdout)
+        self.assertFalse((Path(self.env["HOME"]) / ".profile").exists())
+        self.assertIn("Verified Git blob checksums", result.stderr)
+        self.assertIn("usage: deleg8r", self.run_command(self.launcher).stdout)
+        self.assertIn("Part of Orimovo", self.run_command(self.launcher, "about").stdout)
+        version = self.run_command(self.launcher, "version", "--short").stdout
+        self.assertEqual(version, f"deleg8r {self.original[:12]}\n")
+        self.env.pop("NO_COLOR", None)
+        self.env["FORCE_COLOR"] = "3"
+        self.assertIn("\033[38;2;", self.run_command(self.launcher, "about").stdout)
+        for flag in ("--no-color", "--plain"):
+            self.assertNotIn("\033", self.run_command(self.launcher, flag, "about").stdout)
+        self.env["NO_COLOR"] = "1"
+        self.assertNotIn("\033", self.run_command(self.launcher, "about").stdout)
+        self.run_command(self.launcher, "stats")
+        for args in (("stats",), ("monitor",), ("chats",), ("version",), ("about",),
+                     ("dashboard", "--chat", "sample"), ("chat", "--chat", "sample")):
+            with self.subTest(args=args):
+                result = self.run_command(self.launcher, *args, "--json")
+                self.assertNotIn("\033", result.stdout)
+                json.loads(result.stdout)
+        self.assertEqual(json.loads(self.run_command(self.launcher, "--json", "version").stdout)["revision"],
+                         self.original)
+        self.assertEqual(self.run_command(self.launcher, "monitor", "--tail", "-1", check=False).returncode, 2)
+
+    def test_tagged_version_and_diagnostics(self):
+        tags = self.archives / "tags.json"
+        tags.write_text(json.dumps([dict(name="v1.2.3", commit=dict(sha=self.original))]))
+        self.env["DELEG8R_TAGS_URL"] = tags.as_uri()
+        commit = self.archives / "commits" / self.original
+        data = json.loads(commit.read_text())
+        data["committer"] = dict(date="2026-12-13T01:00:00Z")
+        commit.write_text(json.dumps(data))
+        self.env["XDG_BIN_HOME"] = self.env.pop("DELEG8R_BIN_DIR")
+        self.install("--no-setup")
+        self.assertEqual(self.run_command(self.launcher, "version").stdout,
+                         f"deleg8r v1.2.3 [{self.original[:12]}, 2026-12-13]\n")
+        self.env["PATH"] = str(self.launcher.parent)
+        result = self.run_command(self.launcher, "doctor", "--json", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(json.loads(result.stdout)["healthy"])
+
+    def test_tampered_update_preserves_release(self):
+        self.install("--no-setup")
+        revision = self.publish("Corrupt archive")
+        metadata = self.archives / "trees" / revision
+        tree = json.loads(metadata.read_text())
+        tree["tree"][0]["sha"] = "0" * 40
+        metadata.write_text(json.dumps(tree))
+        result = self.run_command(self.launcher, "update", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("checksum mismatch", result.stderr)
+        self.assertEqual((self.state / "current").resolve().name, self.original)
+
+        revision = self.publish("Unverified commit")
+        metadata = self.archives / "commits" / revision
+        commit = json.loads(metadata.read_text())
+        commit["verification"] = dict(verified=False, reason="invalid")
+        metadata.write_text(json.dumps(commit))
+        result = self.run_command(self.launcher, "update", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("signature verification failed", result.stderr)
+        self.assertEqual((self.state / "current").resolve().name, self.original)
+
+    def test_menu_navigation_and_restore(self):
+        self.install("--no-setup")
+        self.env.pop("NO_COLOR", None)
+        with self.terminal() as (master, process):
+            self.expect_terminal(master, b"deleg8r doctor")
+            os.write(master, b"j")
+            self.expect_terminal(master, b"deleg8r stats")
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 70, 0, 0))
+            self.expect_terminal(master, b"\033[10;1H")
+            os.write(master, b"/about\r")
+            self.expect_terminal(master, b"enter back to the menu")
+            os.write(master, b"\r")
+            self.expect_terminal(master, b"deleg8r doctor")
+            os.write(master, b"q")
+            self.expect_terminal(master, b"?1049l")
+            self.assertEqual(process.wait(timeout=5), 0)
+            self.assertTrue(termios.tcgetattr(master)[3] & termios.ICANON)
+        with self.terminal("--no-color") as (master, process):
+            self.expect_terminal(master, b"deleg8r doctor")
+            os.write(master, b"\x1b")
+            self.assertEqual(process.wait(timeout=5), 130)
+        with self.terminal("--plain") as (master, process):
+            self.expect_terminal(master, b"usage: deleg8r")
+            self.assertEqual(process.wait(timeout=5), 0)
+
+    @unittest.skipUnless(curses, "needs curses")
+    def test_menu_live_views(self):
+        self.install("--no-setup")
+        with self.terminal() as (master, process):
+            self.expect_terminal(master, b"deleg8r doctor")
+            for key, marker in ((b"2", b"STATS"), (b"3", b"Timeline")):
+                os.write(master, key + b"\r")
+                self.expect_terminal(master, marker)
+                os.write(master, b"q")
+                self.expect_terminal(master, b"enter back to the menu")
+                os.write(master, b"\r")
+                self.expect_terminal(master, b"deleg8r doctor")
+            process.send_signal(2)
+            self.expect_terminal(master, b"?1049l")
+            self.assertEqual(process.wait(timeout=5), 130)
+
+    def test_menu_reports_and_cancel_web(self):
+        self.install("--no-setup")
+        self.run_command(self.launcher, "stats")
+        self.env.update(PATH=str(self.launcher.parent), BROWSER="/bin/true")
+        with self.terminal("--no-color") as (master, process):
+            self.expect_terminal(master, b"deleg8r doctor")
+            for key, marker in ((b"1", b"supported coding client"), (b"4", b"No matching chats")):
+                os.write(master, key + b"\r")
+                output = self.expect_terminal(master, b"enter back to the menu")
+                self.assertIn(marker, output)
+                os.write(master, b"\r")
+                self.expect_terminal(master, b"deleg8r doctor")
+            os.write(master, b"5\r")
+            self.expect_terminal(master, b"http://127.0.0.1:")
+            process.send_signal(2)
+            self.expect_terminal(master, b"enter back to the menu")
+            os.write(master, b"q")
+            self.assertEqual(process.wait(timeout=5), 0)
+
     def test_update_from_pre_web_bootstrap(self):
-        old = (SOURCE / "install.sh").read_text().replace(', "progress.py", "plans.html"', '')
+        old = (SOURCE / "install.sh").read_text().replace(', "progress.py", "plans.html", "clikit.py", "logos.json"', '')
         self.assertNotIn("progress.py", old)
         self.run_command("sh", "-s", "--", "--update", "--no-setup", input=old)
-        for name in ("progress.py", "plans.html"):
+        for name in ("progress.py", "plans.html", "clikit.py", "logos.json"):
             self.assertEqual((self.state / "current" / name).read_bytes(), (SOURCE / name).read_bytes())
         self.assertIn("--token", self.run_command(self.launcher, "web", "--help").stdout)
 
     def test_install_update_and_failed_upgrade(self):
         self.install("--no-setup")
-        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), self.original)
+        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), f"deleg8r {self.original[:12]}")
         request = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                    "params": {"protocolVersion": "2025-11-25"}}
         response = self.run_command(self.launcher, "serve", "--client", "codex",
@@ -100,7 +239,7 @@ class InstallTest(unittest.TestCase):
         self.env.pop("DELEG8R_INSTALL_DIR")
         self.env.pop("DELEG8R_BIN_DIR")
         self.run_command(self.launcher, "update")
-        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), updated)
+        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), f"deleg8r {updated[:12]}")
         self.assertEqual(db.read_bytes(), before)
         self.assertEqual(custom.read_text(), "{}\n")
 
@@ -108,7 +247,7 @@ class InstallTest(unittest.TestCase):
         self.publish("Broken release")
         failed = self.run_command(self.launcher, "update", check=False)
         self.assertNotEqual(failed.returncode, 0)
-        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), updated)
+        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), f"deleg8r {updated[:12]}")
 
     def test_live_mcp_update_preserves_buffered_requests(self):
         source = self.source / "delegate.py"
@@ -209,15 +348,15 @@ class InstallTest(unittest.TestCase):
 
         point_at(self.original)
         self.install("--no-setup")
-        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), self.original)
+        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), f"deleg8r {self.original[:12]}")
         updated = self.publish("Tagged update")
         point_at(updated)
         self.run_command(self.launcher, "update")
-        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), updated)
+        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), f"deleg8r {updated[:12]}")
         for bad in (("invalid",), (self.original, "tag"), (self.original, "commit", "refs/heads/latest")):
             point_at(*bad)
             self.assertNotEqual(self.run_command(self.launcher, "update", check=False).returncode, 0)
-            self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), updated)
+            self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), f"deleg8r {updated[:12]}")
 
     def test_install_configures_path_in_fresh_shells(self):
         home = Path(self.env["HOME"])
@@ -240,20 +379,20 @@ class InstallTest(unittest.TestCase):
                 original = b"# Existing user settings"
                 profile.write_bytes(original)
                 profile.chmod(0o640)
-                self.install("--no-setup")
+                self.install("--no-setup", "--add-path")
                 configured = profile.read_bytes()
                 self.assertTrue(configured.startswith(original + b"\n"))
                 self.assertEqual(profile.stat().st_mode & 0o777, 0o640)
                 profile.write_bytes(original)
-                self.run_command(self.launcher, "update")
+                self.run_command(self.launcher, "update", "--add-path")
                 self.assertEqual(profile.read_bytes(), configured)
-                self.run_command(self.launcher, "update")
+                self.run_command(self.launcher, "update", "--add-path")
                 self.assertEqual(profile.read_bytes(), configured)
                 for mode in modes:
                     search = "-s" if shell == "fish" else "-v"
                     command = f"command {search} deleg8r && deleg8r version"
                     output = self.run_command(binary, mode, command).stdout.splitlines()
-                    self.assertEqual(output, [str(self.launcher), self.original])
+                    self.assertEqual(output, [str(self.launcher), f"deleg8r {self.original[:12]}"])
 
     def report_activity(self, store, task, status, **details):
         return call_tool(store, {}, "codex", "report", {
@@ -315,7 +454,7 @@ class InstallTest(unittest.TestCase):
         master, slave = os.openpty()
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-            env = dict(self.env, TERM="xterm-256color", LC_ALL="en_US.UTF-8")
+            env = dict(self.env, TERM="xterm-256color", LC_ALL="C.UTF-8")
             with subprocess.Popen([self.launcher, *arguments], env=env, stdin=slave, stdout=slave,
                                   stderr=slave) as process:
                 os.close(slave)
@@ -346,6 +485,7 @@ class InstallTest(unittest.TestCase):
                 if time.monotonic() >= end:
                     break
         self.assertIn(marker, output)
+        return output
 
     @unittest.skipUnless(curses, "needs curses")
     def test_interactive_activity_dashboards(self):
@@ -735,7 +875,7 @@ class InstallTest(unittest.TestCase):
         (commands / "python3.10").symlink_to(self.env.pop("DELEG8R_PYTHON"))
         self.env["PATH"] = str(commands)
         self.install("--no-setup")
-        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), self.original)
+        self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), f"deleg8r {self.original[:12]}")
 
     @unittest.skipUnless(shutil.which("claude") and shutil.which("codex"), "needs both real client CLIs")
     def test_setup_preserves_configuration_and_is_idempotent(self):
@@ -781,9 +921,9 @@ class InstallTest(unittest.TestCase):
         before = {path: path.read_bytes() for path in paths}
         report = self.run_command(self.launcher, "doctor", check=False)
         for client in ("claude", "codex"):
-            self.assertIn(f"OK {client} MCP registration", report.stdout)
-            self.assertIn(f"OK {client} hook registration (2/2 user hooks)", report.stdout)
-            self.assertIn(f"OK {client} local MCP handshake", report.stdout)
+            self.assertIn(f"✓ {client} MCP registration", report.stdout)
+            self.assertIn(f"✓ {client} hook registration (2/2 user hooks)", report.stdout)
+            self.assertIn(f"✓ {client} local MCP handshake", report.stdout)
         self.assertEqual({path: path.read_bytes() for path in paths}, before)
 
         event = {"hook_event_name": "UserPromptSubmit", "session_id": "installer-test",
@@ -806,8 +946,8 @@ class InstallTest(unittest.TestCase):
         self.assertIn("task_delegation", json.loads(claude_registry.read_text())["mcpServers"])
         detached = self.run_command(self.launcher, "doctor", "codex", check=False)
         self.assertEqual(detached.returncode, 1)
-        self.assertIn("FAIL codex MCP registration", detached.stdout)
-        self.assertIn("FAIL codex hook registration (0/2 user hooks)", detached.stdout)
+        self.assertIn("✗ codex MCP registration", detached.stdout)
+        self.assertIn("✗ codex hook registration (0/2 user hooks)", detached.stdout)
 
         self.run_command(self.launcher, "hook", "codex")
         self.run_command(self.launcher, "unhook")
