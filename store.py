@@ -11,6 +11,11 @@ import time
 import uuid
 from pathlib import Path
 
+if __package__:
+    from .models import valid_worker_model
+else:
+    from models import valid_worker_model
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS notes (
@@ -814,7 +819,8 @@ class Store:
                 if tests or evidence or not usage:
                     raise ValueError("Measurement accepts only usage counters")
                 update = previous.copy()
-            if task["plan"].get("requires_dispatch"):
+            requires_dispatch = task["plan"].get("requires_dispatch")
+            if requires_dispatch:
                 if not previous and step_id not in ready_steps(task, parallel):
                     raise ValueError("Dispatch only a ready step")
                 if status == "blocked" and not evidence.strip():
@@ -832,12 +838,23 @@ class Store:
             agent_name = agent_name or previous.get("agent_name")
             if agent_name:
                 update["agent_name"] = agent_name
+            stored_model = previous.get("agent_model")
+            # Older running reports may contain placeholders. Allow the worker to correct them.
+            if requires_dispatch and not valid_worker_model(stored_model):
+                stored_model = None
+                update.pop("agent_model", None)
             if agent_model is not None:
-                agent_model = agent_model.strip()
-                if not agent_model or previous.get("agent_model") not in (None, agent_model):
+                if isinstance(agent_model, str):
+                    agent_model = agent_model.strip()
+                if not valid_worker_model(agent_model):
+                    raise ValueError("Supply the worker's runtime model as agent_model. Omit it while pending.")
+                if stored_model and stored_model != agent_model:
                     raise ValueError("Supply a consistent worker model for this step")
-            if agent_model or previous.get("agent_model"):
-                update["agent_model"] = agent_model or previous["agent_model"]
+            if agent_model or stored_model:
+                update["agent_model"] = agent_model or stored_model
+            elif status == "done" and requires_dispatch:
+                raise ValueError("Ask the worker for its runtime agent_model before reporting done. "
+                                 "If unavailable, report blocked with a reason.")
             if status == "running" and previous.get("status") != "running":
                 check_worker_capacity(reports, parallel)
             if usage is not None:

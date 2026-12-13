@@ -147,6 +147,20 @@ def codex_turn_usage(lines, models=None):
                 yield measured_tokens("codex", event.get("usage"))
 
 
+def valid_worker_model(model, *, id_only=False):
+    """Allow runtime model IDs and display names, excluding placeholders and host labels."""
+    pattern = r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}" if id_only else r"[a-zA-Z0-9][a-zA-Z0-9._:/() +-]{0,119}"
+    if not isinstance(model, str) or not re.fullmatch(pattern, model):
+        return False
+    return re.sub(r"[^a-z0-9]", "", model.lower()) not in {
+        "unknown", "unknownmodel", "modelunknown", "unreported", "notreported", "modelnotreported",
+        "unavailable", "notavailable", "unspecified", "notspecified", "notprovided", "unset", "missing",
+        "na", "none", "null", "pending", "tbd", "placeholder", "auto", "default", "inherited",
+        "planner", "sameasplanner", "coordinator", "sameascoordinator", "sameasparent",
+        "worker", "host", "codex", "claude",
+    }
+
+
 def worker_measurement(client, stream):
     """Normalize one worker invocation without retaining messages or tool arguments."""
     models = set()
@@ -176,7 +190,7 @@ def worker_measurement(client, stream):
         del totals["cached_input_tokens"]
     # A multi-model stream cannot identify one worker model unambiguously.
     model = next(iter(models)) if len(models) == 1 else ""
-    return totals, model if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}", model) else None
+    return totals, model if valid_worker_model(model, id_only=True) else None
 
 
 def worker_tokens(client, stream):
