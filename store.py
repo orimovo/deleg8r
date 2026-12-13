@@ -790,7 +790,7 @@ class Store:
                 task["generation"] += 1
             return task
 
-    def report(self, thread, client, task_id, revision, step_id, status, evidence, tests=(), agent_name=None, usage=None, parallel=4, *, usage_only=False, changed_paths=None):
+    def report(self, thread, client, task_id, revision, step_id, status, evidence, tests=(), agent_name=None, usage=None, parallel=4, *, usage_only=False, changed_paths=None, agent_model=None):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             task = self.get_task(thread, client, task_id)
@@ -832,6 +832,12 @@ class Store:
             agent_name = agent_name or previous.get("agent_name")
             if agent_name:
                 update["agent_name"] = agent_name
+            if agent_model is not None:
+                agent_model = agent_model.strip()
+                if not agent_model or previous.get("agent_model") not in (None, agent_model):
+                    raise ValueError("Supply a consistent worker model for this step")
+            if agent_model or previous.get("agent_model"):
+                update["agent_model"] = agent_model or previous["agent_model"]
             if status == "running" and previous.get("status") != "running":
                 check_worker_capacity(reports, parallel)
             if usage is not None:

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-mode="web">
+<html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Plans · deleg8r</title>
@@ -56,8 +56,53 @@ nav{max-height:145px}
 header{padding:12px}
 .box{padding:12px}
 }
+:root{color-scheme:light dark;--surface:var(--color-background-primary,light-dark(#fff,#202124));--ink:var(--color-text-primary,light-dark(#21243a,#eeeef1));--muted:var(--color-text-secondary,light-dark(#62677c,#b4b6c1));--line:var(--color-border-secondary,light-dark(#dfe2ed,#404149));--accent:var(--color-text-info,light-dark(#5445c3,#aea6ff));--soft:color-mix(in srgb,var(--ink) 7%,transparent)}
+body{color:var(--ink);background:light-dark(#f5f6fa,#17181b);font-family:var(--font-sans,system-ui,sans-serif)}
+header,.box,button,input{background:var(--surface);border-color:var(--line)}
+small,.sub{color:var(--muted)}
+code,.track,.pill{background:var(--soft);color:var(--muted)}
+summary{color:var(--accent)}
+.running{--tone:var(--accent)}
+.done,.complete,.passed,#feed{--tone:var(--color-text-success,light-dark(#18714d,#78d9b0))}
+.blocked,.failed,.needs_work,#feed.off{--tone:var(--color-text-danger,light-dark(#ae381c,#ffa08b))}
+#feed,#feed.off{color:var(--tone)}
+.pill:is(.running,.done,.complete,.passed,.blocked,.failed,.needs_work){color:var(--tone);background:color-mix(in srgb,var(--tone) 12%,transparent)}
+.running:before{content:"";display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin-right:5px;animation:pulse 1.6s infinite}
+.track div{background:var(--accent)}
+#loading{padding:16px;max-width:940px;margin:auto}
+#loading i{display:block;height:12px;margin:10px 0;border-radius:6px;background:linear-gradient(100deg,var(--soft) 30%,var(--line),var(--soft) 70%) 100% 0/250% 100%;animation:shimmer 1.6s infinite}
+#loading i:first-child{width:64%}
+#loading i:last-child{width:80%}
+[data-mode=card] body{background:var(--surface);font-size:13px}
+[data-mode=card] header{padding:6px 12px;gap:6px;border:0}
+[data-mode=card] header :is(.logo,.sub){display:none}
+[data-mode=card] strong{font-size:13px;letter-spacing:0}
+[data-mode=card] main{padding:0 12px 10px}
+[data-mode=card] h1{font-size:15px;letter-spacing:-.2px;margin:4px 0 8px}
+[data-mode=card] .track{height:4px;margin:6px 0}
+[data-mode=card] .row{gap:6px}
+[data-mode=card] :is(.pill,small,.sub,#feed){font-size:11px}
+[data-mode=card] .box{padding:7px 9px;margin:4px 0;border-radius:var(--border-radius-md,8px)}
+.box>summary,.group>summary{margin:0;color:inherit;font-weight:400}
+.box>summary:hover,.group>summary:hover{color:var(--accent)}
+.box>summary .row{display:inline-flex;width:calc(100% - 20px);vertical-align:middle}
+.group>summary{font-weight:600;padding:6px 0}
+.toolbar{margin:8px 0}
+.toolbar button{padding:3px 9px;font-size:12px;border-radius:14px}
+.toolbar button[aria-pressed=true]{color:var(--accent);border-color:currentColor;background:var(--soft)}
+[data-active=true] .step:not([data-state=running],[data-state=blocked]){display:none}
+[data-state=running]{border-color:var(--accent)}
+[data-state=blocked]{border-color:var(--color-text-danger,#d36b52)}
+.arrive{animation:arrive .28s ease-out}
+.changed{animation:pickup .65s ease-out}
+@keyframes arrive{from{opacity:0;transform:translateY(5px)}}
+@keyframes pickup{30%{transform:translateY(-3px);box-shadow:0 4px 14px var(--soft);background:color-mix(in srgb,var(--accent) 12%,var(--surface))}}
+@keyframes shimmer{to{background-position:-60% 0}}
+@keyframes pulse{50%{opacity:.35}}
+@media(prefers-reduced-motion:reduce){*,:before{animation:none!important;transition:none!important}}
 </style>
-<header><span class="logo">8</span><strong>deleg8r</strong><span class="sub">/ Plans</span><span role="status" id="feed">Connecting…</span></header>
+<header data-mode="web"><span class="logo">8</span><strong>deleg8r</strong><span class="sub">/ Plans</span><span role="status" id="feed">Connecting…</span></header>
+<div id="loading" aria-label="Loading plan" role="status"><i></i><i></i><i></i></div>
 <form hidden><h2>Access token</h2><input aria-label="Access token" type="password" autocomplete="off" required><button>Open dashboard</button></form>
 <div id="layout" hidden>
 <aside><div class="label" id="count">Plans</div><input type="search" placeholder="Find a goal or task ID" aria-label="Search plans"><nav></nav></aside>
@@ -66,7 +111,9 @@ header{padding:12px}
 <script>
 'use strict';
 const $ = selector => document.querySelector(selector);
-const card = document.documentElement.dataset.mode === 'card';
+// Hosts may wrap the resource and discard attributes on the outer html tag.
+const card = !!$('header[data-mode=card]');
+if (card) document.documentElement.dataset.mode = 'card';
 const main = $('main'), layout = $('#layout'), feed = $('#feed');
 let token = '', plans = [], selected = location.hash.slice(1), previous = '', paused = false;
 function element(parent, tag, text, cls='') {
@@ -95,15 +142,22 @@ setInterval(() => document.querySelectorAll('[data-start]').forEach(n => {
   n.textContent = duration(Number(n.dataset.start), null);
 }),1000);
 function status(message, error=false) {
+  $('#loading').hidden = true;
   feed.textContent = message;
   feed.classList.toggle('off',error);
 }
+let lastTask, activeOnly=false;
 function draw(task) {
   layout.hidden = false;
   status('● Live');
   const key = JSON.stringify(task);
   if (previous === key) return;
   const opened = new Set(Array.from(main.querySelectorAll('details[open]'), d=>d.dataset.key));
+  const same = task && lastTask && task.id===lastTask.id && task.revision===lastTask.revision;
+  const before = same ? lastTask : null;
+  const focus = document.activeElement?.closest('[data-key]')?.dataset.key;
+  if (!same) activeOnly=false;
+  lastTask=task;
   previous = key;
   main.replaceChildren();
   if (!task) {
@@ -111,20 +165,34 @@ function draw(task) {
     element(main,'p','New plans will appear here automatically.');
     return;
   }
+  function group(title, id) {
+    if (!card) {
+      element(main,'h2',title);
+      return main;
+    }
+    const section=element(main,'details',null,'group');
+    section.dataset.key=id;
+    section.open=opened.has(id) && !!same;
+    element(section,'summary',title);
+    return section;
+  }
   const review = task.review;
   const meta = element(main,'div',null,'row');
   state(meta, task.state);
   element(meta,'span',task.client+' · '+task.tier+' · Revision '+task.revision,'sub');
   elapsed(meta, task.started, task.state==='complete' ? review.created : null);
-  element(main,'h1',task.goal);
+  element(main,'h1',task.goal, same?'':'arrive');
   const summary = element(main,'div',null,'row');
   element(summary,'b',task.done+' of '+task.steps.length+' steps done');
-  element(summary,'small','Started '+stamp(task.started),'end');
+  if (!card) element(summary,'small','Started '+stamp(task.started),'end');
   const bar = element(main,'div',null,'track');
-  element(bar,'div').style.width = (100*task.done/(task.steps.length||1))+'%';
+  const fill=element(bar,'div');
+  const percent=n=>100*n/(task.steps.length||1)+'%';
+  fill.style.width=percent(task.done);
+  if (before?.done!==task.done && !matchMedia('(prefers-reduced-motion: reduce)').matches)
+    fill.animate([{width:percent(before?.done||0)},{width:fill.style.width}],{duration:450,easing:'ease-out'});
   if (review) {
-    element(main,'h2','Review');
-    const box = element(main,'section',null,'box');
+    const box = element(group('Review · '+review.result.verdict,'review'),'section',null,'box');
     const row = element(box,'div',null,'row');
     state(row, review.result.verdict);
     element(row,'code',review.snapshot);
@@ -134,15 +202,47 @@ function draw(task) {
     for (const [id,reason] of Object.entries(review.result.pending_checks||{}))
       element(box,'p',id+' · '+reason);
   }
-  element(main,'h2','Plan');
+  const toolbar=element(main,'div',null,'row toolbar');
+  const active=task.steps.filter(s=>['running','blocked'].includes(task.reports[s.id]?.status)).length;
+  const all=element(toolbar,'button','All '+task.steps.length);
+  const filter=element(toolbar,'button','Active '+active);
+  all.dataset.key='all';
+  filter.dataset.key='filter';
+  const empty=element(main,'small','No active steps');
+  function select(value) {
+    activeOnly=value;
+    main.dataset.active=String(value);
+    all.setAttribute('aria-pressed',String(!value));
+    filter.setAttribute('aria-pressed',String(value));
+    empty.hidden=!value || active>0;
+  }
+  all.onclick=()=>select(false);
+  filter.onclick=()=>select(true);
+  select(activeOnly);
   for (const step of task.steps) {
     const report = task.reports[step.id] || {}, clock = task.times[step.id] || {};
-    const box = element(main,'section',null,'box');
-    const row = element(box,'div',null,'row');
+    const box = element(main,card?'details':'section',null,'box step');
+    const old=before?.reports[step.id];
+    box.dataset.state=report.status||'pending';
+    if (!before) box.classList.add('arrive');
+    else if (old?.status!==report.status || old?.agent_name!==report.agent_name)
+      box.classList.add('changed');
+    if (card) {
+      box.dataset.key='step/'+step.id;
+      box.open=!!same && opened.has(box.dataset.key);
+    }
+    const row = element(card?element(box,'summary'):box,'div',null,'row');
     const done = report.status==='done';
     element(row,'b',(done?'✓ ':'')+step.id);
     state(row, report.status || 'pending');
-    if (report.status) elapsed(row,clock.end != null || report.status==='running' ? clock.start : null,clock.end);
+    if (report.agent_name) element(row,'span',report.agent_name,'sub');
+    if (report.agent_model) element(row,'code',report.agent_model);
+    else if (report.agent_name) element(row,'small','Model unreported');
+    if (done && clock.end!=null) {
+      const at=element(row,'small',new Date(clock.end*1000).toLocaleTimeString(),'end');
+      at.title=stamp(clock.end);
+    }
+    if (clock.start!=null && (clock.end!=null || report.status==='running')) elapsed(row,clock.start,clock.end);
     element(box,'p',step.brief);
     if (report.status) {
       const agent = report.agent_name || 'Unrecorded agent';
@@ -162,10 +262,10 @@ function draw(task) {
     if (step.needs?.length) element(detail,'p','Depends on '+step.needs.join(', '));
     element(detail,'p',step.done_when);
   }
-  if (task.checks.length) element(main,'h2','Verification');
+  const checks=task.checks.length && group('Verification · '+task.checks.length,'checks');
   for (const check of task.checks) {
     const result = task.tests[check.id];
-    const box = element(main,'section',null,'box');
+    const box = element(checks,'section',null,'box');
     const row = element(box,'div',null,'row');
     element(row,'b',check.id);
     state(row,result?.outcome || 'pending');
@@ -177,7 +277,11 @@ function draw(task) {
       element(box,'code',result.snapshot);
     }
   }
-  element(main,'small','Task '+task.id);
+  element(card?group('Task details','task'):main,'small','Task '+task.id);
+  if (focus) {
+    const target=Array.from(main.querySelectorAll('[data-key]')).find(n=>n.dataset.key===focus);
+    (target?.querySelector('summary')||target)?.focus({preventScroll:true});
+  }
 }
 function list() {
   const query = $('aside input').value.trim().toLowerCase();
@@ -231,8 +335,21 @@ async function refresh() {
 }
 function connectCard() {
   let seq=0, args, pending, hostOrigin='*';
+  let observer;
+  function theme(context) {
+    if (!context) return;
+    const style=document.documentElement.style;
+    if (['dark','light'].includes(context.theme)) style.colorScheme=context.theme;
+    for (const [name,value] of Object.entries(context.styles?.variables||{})) {
+      if (/^--(color-|font-|border-radius-)/.test(name) && typeof value==='string')
+        style.setProperty(name,value);
+    }
+  }
   function send(method,params,id) {
-    parent.postMessage({jsonrpc:'2.0',method,params,id},hostOrigin);
+    const message = {jsonrpc:'2.0',method,params};
+    // Structured clone preserves an undefined id, which breaks notification detection.
+    if (id !== undefined) message.id = id;
+    parent.postMessage(message,hostOrigin);
   }
   function poll() {
     if (!args?.task_id || pending || document.hidden) return;
@@ -246,8 +363,18 @@ function connectCard() {
     if (msg.id===1 && msg.result) {
       if (event.origin!=='null') hostOrigin=event.origin;
       send('ui/notifications/initialized',{});
+      theme(msg.result.hostContext);
+      if (typeof ResizeObserver!=='undefined' && !observer) {
+        observer=new ResizeObserver(()=>send('ui/notifications/size-changed',{
+          height:Math.ceil(document.body.getBoundingClientRect().height)
+        }));
+        observer.observe(document.body);
+      }
+    } else if (msg.method==='ui/notifications/host-context-changed') {
+      theme(msg.params);
     } else if (msg.method==='ui/resource-teardown') {
       clearTimeout(timer);
+      observer?.disconnect();
       args=null;
       pending=null;
       parent.postMessage({jsonrpc:'2.0',id:msg.id,result:{}},hostOrigin);
