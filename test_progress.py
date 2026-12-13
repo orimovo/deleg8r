@@ -1,5 +1,7 @@
 """Plan cards, review freshness and loopback access."""
 import json
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -77,6 +79,35 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(refresh["structuredContent"], self.view())
         other = self.rpc("tools/call", name="plan_progress", arguments=dict(self.args, thread="other"))
         self.assertTrue(other["isError"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for card JavaScript")
+    def test_wrapped_card_handshake(self):
+        page = self.rpc("resources/read", uri=progress.URI)["contents"][0]["text"]
+        body = page.split("</style>", 1)[1]
+        self.assertIn('<header data-mode="card">', body)
+        script = body.split("<script>", 1)[1].split("</script>", 1)[0]
+        harness = """
+            const assert = require('node:assert/strict');
+            const sent = [];
+            const parent = {postMessage: (msg, origin) => sent.push([msg, origin])};
+            let receive;
+            const addEventListener = (name, fn) => { if (name === 'message') receive = fn };
+            const location = {hash:''};
+            const document = {documentElement:{dataset:{}}, querySelector:()=>({}),
+                              addEventListener:()=>{}};
+            const setInterval = ()=>{};
+        """
+        checks = """
+            const [[request]] = sent;
+            assert.equal(request.method, 'ui/initialize');
+            const origin = 'https://host.example';
+            receive({source:parent, origin, data:{jsonrpc:'2.0', id:request.id, result:{}}});
+            assert.deepEqual(sent[1], [
+                {jsonrpc:'2.0', method:'ui/notifications/initialized', params:{}}, origin
+            ]);
+        """
+        subprocess.run(["node", "-"], input=harness + script + checks, text=True,
+                       check=True, timeout=5)
 
     def test_loopback(self):
         for token in (None, "test-token"):

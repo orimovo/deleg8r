@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-mode="web">
+<html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Plans · deleg8r</title>
@@ -57,7 +57,7 @@ header{padding:12px}
 .box{padding:12px}
 }
 </style>
-<header><span class="logo">8</span><strong>deleg8r</strong><span class="sub">/ Plans</span><span role="status" id="feed">Connecting…</span></header>
+<header data-mode="web"><span class="logo">8</span><strong>deleg8r</strong><span class="sub">/ Plans</span><span role="status" id="feed">Connecting…</span></header>
 <form hidden><h2>Access token</h2><input aria-label="Access token" type="password" autocomplete="off" required><button>Open dashboard</button></form>
 <div id="layout" hidden>
 <aside><div class="label" id="count">Plans</div><input type="search" placeholder="Find a goal or task ID" aria-label="Search plans"><nav></nav></aside>
@@ -66,7 +66,9 @@ header{padding:12px}
 <script>
 'use strict';
 const $ = selector => document.querySelector(selector);
-const card = document.documentElement.dataset.mode === 'card';
+// Hosts may wrap the resource and discard attributes on the outer html tag.
+const card = !!$('header[data-mode=card]');
+if (card) document.documentElement.dataset.mode = 'card';
 const main = $('main'), layout = $('#layout'), feed = $('#feed');
 let token = '', plans = [], selected = location.hash.slice(1), previous = '', paused = false;
 function element(parent, tag, text, cls='') {
@@ -232,7 +234,10 @@ async function refresh() {
 function connectCard() {
   let seq=0, args, pending, hostOrigin='*';
   function send(method,params,id) {
-    parent.postMessage({jsonrpc:'2.0',method,params,id},hostOrigin);
+    const message = {jsonrpc:'2.0',method,params};
+    // Structured clone preserves an undefined id, which breaks notification detection.
+    if (id !== undefined) message.id = id;
+    parent.postMessage(message,hostOrigin);
   }
   function poll() {
     if (!args?.task_id || pending || document.hidden) return;
