@@ -41,6 +41,34 @@ class PlanTests(unittest.TestCase):
     def view(self):
         return progress.snapshot(self.store.db, self.key)
 
+    def test_handoff_and_model_relay_on_both_hosts(self):
+        step = dict(id="fix", needs=[], paths=["sync.py"], mode="write", brief="Replay edits",
+                    done_when="Offline edits survive a reconnect")
+        plan = dict(self.plan, steps=[step, dict(step, id="other", paths=["other.py"])],
+                    planner=dict(source="cli", model="planner-only"), requires_dispatch=True)
+        for client in ("codex", "claude"):
+            with self.subTest(client=client):
+                task = self.store.create_task("chat", client, "focused", plan)
+                args = dict(thread="chat", task_id=task["id"], revision=1, step_id="fix")
+                response = dispatch(self.store, self.config, client, "tools/call",
+                                    dict(name="handoff", arguments=args))
+                raw = response["content"][0]["text"]
+                packet = json.loads(raw)
+                self.assertEqual((packet["task_id"], packet["revision"]), (task["id"], 1))
+                self.assertEqual((packet["goal"], packet["step"]), (plan["goal"], step))
+                self.assertNotIn("other.py", raw)
+                self.assertNotIn("planner-only", raw)
+                instructions = packet["instructions"]
+                for text in ("now and at completion", "task_id", "revision", "step_id", "agent_model",
+                             "runtime model ID", "Never guess", "Do not delegate"):
+                    self.assertIn(text, instructions)
+                hook = hook_context(client, "chat", "turn", "focused", {"hypothesis": "Check sync"})
+                context = hook["hookSpecificOutput"]["additionalContext"]
+                for text in ("full handoff", "task goal", "assigned step", "model at startup and completion",
+                             "agent_model from dispatch", "ask the worker now", "task_id, revision and step_id",
+                             "running update", "immediately", "Never infer it from the planner", "report blocked"):
+                    self.assertIn(text, context)
+
     def test_worker_model_must_be_unambiguous_runtime_metadata(self):
         counts = {"input_tokens": 30, "output_tokens": 15}
         for client, data in [
@@ -102,9 +130,16 @@ class PlanTests(unittest.TestCase):
         with patch("progress.snapshot", side_effect=AssertionError("full snapshot on report")):
             response = self.rpc("tools/call", name="report", arguments=dict(args, status="running"))
         self.assertIsNone(response["structuredContent"]["step"]["agent_model"])
+        self.assertEqual(json.loads(response["content"][0]["text"]), response["structuredContent"])
+        request = response["structuredContent"]["model_request"]
+        for text in ("Ask this worker", "runtime model ID", "running again", "agent_model"):
+            self.assertIn(text, request)
         change()
         report = self.rpc("tools/call", name="report", arguments=dict(args, status="running", agent_model="known"))
         self.assertEqual(report["structuredContent"]["step"]["agent_model"], "known")
+        self.assertNotIn("model_request", report["structuredContent"])
+        inherited = self.rpc("tools/call", name="report", arguments=dict(args, status="running"))
+        self.assertEqual(inherited["structuredContent"], report["structuredContent"])
         model = change()
         self.assertEqual(model["reports"]["sync"]["agent_model"], "known")
         self.assertNotIn("events", model)
@@ -201,6 +236,7 @@ prompt = sys.stdin.read()"""))
             self.assertNotIn("isError", response)
         payload = json.loads(response["content"][0]["text"])
         self.assertEqual(payload["step"], dict(id="sync", status="running", agent_name="River", agent_model="worker-v2"))
+        self.assertNotIn("model_request", payload)
         self.assertEqual(payload, response["structuredContent"])
         self.assertEqual(self.view()["state"], "running")
         with patch("store.time.time", return_value=30):
@@ -212,6 +248,7 @@ prompt = sys.stdin.read()"""))
         self.assertEqual(response["structuredContent"]["step"], dict(
             id="sync", status="done", agent_name="River", agent_model="worker-v2", ended=30))
         self.assertEqual(response["structuredContent"]["done"], 1)
+        self.assertNotIn("model_request", response["structuredContent"])
         data = self.view()
         self.assertEqual(data["state"], "awaiting review")
         self.assertEqual(data["started"], 10)
@@ -243,6 +280,7 @@ prompt = sys.stdin.read()"""))
         payload = json.loads(result["content"][0]["text"])
         self.assertEqual(payload["step"]["status"], "blocked")
         self.assertIsNone(payload["step"]["agent_model"])
+        self.assertNotIn("model_request", payload)
         self.assertEqual((payload["done"], payload["total"]), (0, 2))
         self.assertNotIn("checklist", payload)
         self.assertNotIn("chat_update", payload)
@@ -263,7 +301,10 @@ prompt = sys.stdin.read()"""))
             self.assertEqual(tools[name]["_meta"]["ui"]["resourceUri"], progress.URI)
             self.assertEqual(tools[name]["_meta"]["ui"]["preferredModelDisplayMode"], "inline")
         self.assertEqual(tools["plan_progress"]["_meta"]["ui"]["visibility"], ["app"])
-        self.assertIn("step", tools["report"]["outputSchema"]["required"])
+        report = tools["report"]["outputSchema"]
+        self.assertIn("step", report["required"])
+        self.assertEqual(report["properties"]["model_request"]["type"], "string")
+        self.assertNotIn("model_request", report["required"])
         self.assertEqual(len(tools["plan_progress"]["outputSchema"]["oneOf"]), 3)
         page = self.rpc("resources/read", uri=progress.URI)["contents"][0]
         self.assertIn('data-mode="card"', page["text"])

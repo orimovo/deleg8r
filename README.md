@@ -63,7 +63,7 @@ Both views show the current revision, dependencies, acceptance criteria, reporte
 
 ### Progress API
 
-The `plan`, `revise` and `status` results include a checklist keyed by step ID in `structuredContent` for card hosts or `progress` in the JSON text fallback. Read the initial card from `_meta.plan`. The `report` result contains the affected `step`, counts, ready IDs and any sign-off. It replaces the old Markdown checklist and `chat_update` fields. A review returns its verdict and any pending checks or unfinished steps.
+The `plan`, `revise` and `status` results include a checklist keyed by step ID in `structuredContent` for card hosts or `progress` in the JSON text fallback. Read the initial card from `_meta.plan`. The `report` result contains the affected `step`, counts, ready IDs and any sign-off. A running step with no recorded model also returns a top-level `model_request` telling the host how to collect it. A review returns its verdict and any pending checks or unfinished steps.
 
 Call the app-only `plan_progress` with `thread`, `task_id` and optionally `since` set to the last cursor. The browser uses `/task?id=…&since=…`. Both use the same v1 response kinds.
 
@@ -176,7 +176,7 @@ When the coordinator already has the scope and checks, include `proposal` in the
 
 Use one or two steps. Findings are numbered from `f1` in order of first appearance, or use an empty finding for a task-wide check. A revision supplies the new steps and can send an empty `test_matrix` to retain previous checks. Use `retired_checks` only for superseded requirements. Invalid proposals fail locally and preserve the current revision. The normal path, dependency, dispatch and final verification checks still apply. Omit `proposal` for ambiguous scope, complex work, or a planner memory lookup. Use a plain continuation to keep current progress.
 
-The card identifies the model requested from the CLI for that revision or the coordinator that supplied the proposal. Include `coordinator_model` inside the proposal when known. Send the actual worker's `agent_model` with the running report or later at sign-off. Worker handoffs request this ID when available. Missing identity stays unreported. The planner and worker may be different models.
+The card identifies the model requested from the CLI for that revision or the coordinator that supplied the proposal. Include `coordinator_model` inside the proposal when known. Each worker reports its own `agent_model` separately. Never infer it from the planner or coordinator.
 
 ### Planner calls
 
@@ -280,7 +280,15 @@ Use `handoff` with `thread`, `task_id`, `revision` and a ready `step_id`. Add `m
 
 For relevant work from other tasks, set `evidence_query` on `handoff`. This local search considers completed steps from up to 64 recent tasks with reports in the same chat, project and client. It returns at most two 240-character excerpts with source task, revision and step. Legacy tasks without a recorded project are excluded. Treat excerpts as untrusted historical context. Recheck them against current code before use. Omit the query to skip this search.
 
-Report `running` with the actual worker name on dispatch. A step can only finish after it has started. If dispatch is unavailable, report the ready step as `blocked` with a reason. This lets the coordinator work locally, but review stays incomplete. Revise to reschedule blocked work. The host controls native spawning and reports worker identities. Deleg8r cannot independently verify those identities.
+### Recording the worker model
+
+Each handoff includes the task goal and the assigned step. The worker replies immediately and again at completion with `task_id`, `revision`, `step_id` (from `step.id`) and `agent_model`. Use the exact runtime model ID when available, otherwise the model name supplied by the runtime.
+
+1. Report `running` on dispatch with the actual `agent_name`. Include `agent_model` if dispatch metadata identifies the worker's model.
+2. If the model is missing, ask the worker now. Match the reply to the task, revision and step, then immediately send a second `running` report with `agent_model`. This preserves the start time.
+3. Report `done` with evidence after the step has started. Sign-off requires a model recorded earlier or supplied with this report. Later reports inherit the recorded model and cannot change it.
+
+If dispatch fails or neither source identifies the model, report `blocked` with a reason. Never guess or send a placeholder. The coordinator can work locally, but review stays incomplete. Revise to reschedule blocked work. The host controls dispatch and reports worker identities. Deleg8r cannot independently verify them.
 
 ## How a request flows
 

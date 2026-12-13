@@ -1,5 +1,6 @@
 """End-to-end hook and stdio tests using deterministic Claude and Codex executables."""
 
+import io
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from delegate import apply_plan_rules, call_tool, dispatch, portable_profile, prompt_hook, thread_key
-from models import PLAN, validate
+from models import PLAN, validate, worker_measurement
 from store import Store
 
 
@@ -210,12 +211,25 @@ class DelegationFlow(unittest.TestCase):
         for missing in ({}, {"agent_name": "/root"}, {"agent_name": "  "}):
             self.assertIn("error", tool("report", **task, step_id="fix", status="running", evidence="", **missing))
         self.assertIn("error", tool("report", **task, step_id="fix", status="done", evidence="Skipped"))
-        tool("report", **task, step_id="fix", status="running", evidence="Started", agent_name="worker-1",
-             usage={"input_tokens": 10, "cached_input_tokens": 4})
+        worker_model = client + "-worker-v1"
+        started = tool("report", **task, step_id="fix", status="running", evidence="Started",
+                       agent_name="/root/pr_scope", usage={"input_tokens": 10, "cached_input_tokens": 4})
+        self.assertIsNone(started["step"]["agent_model"])
+        self.assertIn("agent_model", started["model_request"])
         self.assertEqual(run_hook({**edit, "turn_id": turn}), {})
         self.assertIn("error", tool("report", **task, step_id="fix", status="done", agent_name="other", evidence=""))
-        tool("report", **task, step_id="fix", status="done", evidence="Patched", tests=[evidence],
-             usage={"input_tokens": 20, "output_tokens": 7, "tools": [{"name": "Read", "calls": 2}]})
+        finish = dict(**task, step_id="fix", status="done", evidence="Patched", tests=[evidence],
+                      usage={"input_tokens": 20, "output_tokens": 7, "tools": [{"name": "Read", "calls": 2}]})
+        self.assertIn("agent_model", tool("report", **finish)["error"])
+        self.assertIn("agent_model", tool("report", **finish, agent_model="unknown")["error"])
+        pending = tool("status", task_id=task["task_id"])
+        self.assertEqual(pending["tests"], {})
+        self.assertEqual(pending["reports"]["fix"], dict(
+            status="running", evidence="Started", agent_name="/root/pr_scope",
+            usage={"input_tokens": 10, "cached_input_tokens": 4}))
+        finished = tool("report", **finish, agent_model=worker_model)
+        self.assertEqual(finished["step"]["agent_model"], worker_model)
+        self.assertNotIn("model_request", finished)
         review = {"snapshot": "final-snapshot", "integration_evidence": "Clean diff and pytest output"}
         self.assertEqual(tool("review", **task, **review)["pending_checks"], {"warm": "stale"})
         verified_evidence = {**evidence, "snapshot": "final-snapshot"}
@@ -227,8 +241,12 @@ class DelegationFlow(unittest.TestCase):
         }})
         self.assertIn("error", tool("report", **task, step_id="fix", status="done", evidence="Old report"))
         task["revision"] = revised["revision"]
-        tool("report", **task, step_id="fix", status="running", agent_name="worker-2", evidence="Started")
-        tool("report", **task, step_id="fix", status="done", evidence="Added check")
+        tool("report", **task, step_id="fix", status="running", agent_name="worker-2",
+             agent_model=worker_model, evidence="Started")
+        self.assertIn("error", tool("report", **task, step_id="fix", status="done",
+                                    agent_model="different", evidence="Added check"))
+        finished = tool("report", **task, step_id="fix", status="done", evidence="Added check")
+        self.assertEqual(finished["step"]["agent_model"], worker_model)
         both_checks = {**verified_evidence, "check_ids": ["warm", "cold"]}
         self.assertEqual(tool("review", **task, **review, tests=[both_checks])["verdict"], "complete")
         events = [json.loads(line) for line in log.read_text().splitlines()]
@@ -376,7 +394,8 @@ class RoutingTests(unittest.TestCase):
         base = dict(thread=self.thread, task_id=task["id"], revision=1)
         def report(step, status):
             call_tool(self.store, self.config, "codex", "report", dict(
-                **base, step_id=step, status=status, agent_name="worker-" + step, evidence=step * 60))
+                **base, step_id=step, status=status, agent_name="worker-" + step,
+                agent_model="fixture-worker", evidence=step * 60))
 
         with self.assertRaisesRegex(ValueError, "ready"):
             report("last", "blocked")
@@ -644,6 +663,54 @@ class RoutingTests(unittest.TestCase):
         ]}, "focused")
         self.assertEqual(plan["steps"][1]["needs"], ["scan"])
         self.assertEqual(plan["steps"][1]["role"], "test-writer")
+
+    def test_worker_model_validation_and_measurement(self):
+        counts = {"input_tokens": 10, "output_tokens": 5}
+        for client in ("claude", "codex"):
+            task = self.store.create_task(self.thread, client, "focused", {
+                "requires_dispatch": True, "steps": [{"id": "a", "needs": []}],
+            })
+            step = dict(thread=self.thread, client=client, task_id=task["id"], revision=1,
+                        step_id="a", agent_name="worker", evidence="")
+
+            def measure(model):
+                event = {"type": "turn.completed", "model": model, "usage": counts}
+                return worker_measurement(client, io.StringIO(json.dumps(event)))
+
+            for invalid in (" ", "N/A", "unknown", "PENDING", "unreported", "not-reported",
+                            "unavailable", "default", "auto", "same as planner", client, "<model>"):
+                with self.subTest(client=client, model=invalid):
+                    self.assertEqual(measure(invalid), (counts, None))
+                    with self.assertRaisesRegex(ValueError, "agent_model"):
+                        self.store.report(**step, status="running", agent_model=invalid)
+            self.assertEqual(self.store.get_task(self.thread, client, task["id"]), task)
+            self.store.report(**step, status="running")
+            usage, model = measure("provider/worker-v2.0:latest")
+            measured = self.store.report(**step, status="running", agent_model=model,
+                                         usage=usage, usage_only=True)
+            with self.assertRaisesRegex(ValueError, "consistent"):
+                self.store.report(**step, status="running", agent_model="different",
+                                  usage={"input_tokens": 20}, usage_only=True)
+            self.assertEqual(self.store.get_task(self.thread, client, task["id"]), measured)
+            finished = self.store.report(**step, status="done")
+            self.assertEqual(finished["reports"]["a"]["agent_model"], "provider/worker-v2.0:latest")
+
+    def test_existing_placeholder_cannot_authorize_signoff(self):
+        task = self.store.create_task(self.thread, "claude", "focused", {
+            "requires_dispatch": True, "steps": [{"id": "a", "needs": []}],
+        })
+        # Simulate a running report saved before placeholder validation.
+        reports = {"a": dict(status="running", evidence="", agent_name="qa", agent_model="unknown")}
+        with self.store.db:
+            self.store.db.execute("UPDATE tasks SET reports=? WHERE id=?", (json.dumps(reports), task["id"]))
+        finish = dict(thread=self.thread, client="claude", task_id=task["id"], revision=1, step_id="a",
+                      status="done", evidence="Checked", usage={"input_tokens": 15})
+        before = self.store.db.total_changes
+        with self.assertRaisesRegex(ValueError, "agent_model"):
+            self.store.report(**finish)
+        self.assertEqual(self.store.db.total_changes, before)
+        finished = self.store.report(**finish, agent_model=" Claude Sonnet 4.5 ")
+        self.assertEqual(finished["reports"]["a"]["agent_model"], "Claude Sonnet 4.5")
 
     def test_invalid_worker_counters_are_atomic(self):
         task = self.store.create_task(self.thread, "codex", "focused", {"steps": [{"id": "a", "needs": []}]})
