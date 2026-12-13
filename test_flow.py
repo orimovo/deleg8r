@@ -234,7 +234,7 @@ class DelegationFlow(unittest.TestCase):
         self.assertEqual(tool("review", **task, **review)["pending_checks"], {"warm": "stale"})
         verified_evidence = {**evidence, "snapshot": "final-snapshot"}
         self.assertEqual(tool("review", **task, **review, tests=[verified_evidence])["verdict"], "complete")
-        revised = tool("revise", **task, request="Add a cold check", tier="focused")
+        revised = tool("revise", **task, request="Add a cold check", tier="focused", rerun=["fix"])
         self.assertEqual({row["id"] for row in revised["plan"]["test_matrix"]}, {"cold", "warm"})
         self.assertEqual(revised["tests"], {"warm": {
             key: value for key, value in verified_evidence.items() if key != "check_ids"
@@ -313,11 +313,11 @@ class RoutingTests(unittest.TestCase):
 
     def test_clear_intents_skip_models_and_preserve_dispatch_gates(self):
         routes = {
-            "direct": ("Why does this work?", "Where is the parser defined?", "Has the PR merged?",
+            "direct": ("How is it going?", "Carry on", "What changed?", "Why does this work?", "Where is the parser defined?", "Has the PR merged?",
                        "Please continue with the existing plan.", "Yes, please!", "How about now?", "BUILD_ID?", "What does route_prompt do?",
                        "Have you tested it?", "Please explain the parser.",
                        "Can you explain how to implement the parser?", "Could you debug this without delegating?"),
-            "focused": ("Could you please refactor the parser?", "Would you debug the cache?"),
+            "focused": ("Add another step to check startup", "Add tests for sync", "Could you please refactor the parser?", "Would you debug the cache?"),
             "complex": ("Can you audit this codebase?", "Could you implement the storage migration?"),
         }
         with patch("delegate.ask", side_effect=AssertionError("unexpected classification")):

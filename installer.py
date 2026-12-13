@@ -1398,7 +1398,7 @@ def transcript(store, thread, client, for_llm=False, limit=100):
     ).fetchall()
     labels = {"route": {"direct", "focused", "complex", "budget", "unavailable"},
               "step": {"running", "done", "blocked"}, "plan": {"focused", "complex"},
-              "revise": {"focused", "complex"}, "model": phases, "mcp": TOOLS}
+              "revise": {"focused", "complex"}, "append": {"added"}, "model": phases, "mcp": TOOLS}
     tasks = {}
     events = []
     for row in reversed(rows[:limit]):
@@ -1659,6 +1659,8 @@ def main():
                     raise ValueError("Install the dashboard dependency with pip install textual") from error
                 app.run()
                 return
+            with store.db:
+                store.collect_worker_usage(args.chat, args.client, getattr(args, "task", None))
             store.db.execute("BEGIN")
             if args.action == "transcript":
                 if not 1 <= args.limit <= 1000:

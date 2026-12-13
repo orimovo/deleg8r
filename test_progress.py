@@ -250,7 +250,7 @@ prompt = sys.stdin.read()"""))
         self.assertEqual(response["structuredContent"]["done"], 1)
         self.assertNotIn("model_request", response["structuredContent"])
         data = self.view()
-        self.assertEqual(data["state"], "awaiting review")
+        self.assertEqual(data["state"], "integrating")
         self.assertEqual(data["started"], 10)
         self.assertEqual(data["times"]["sync"], {"start": 12, "end": 30})
         self.assertEqual(data["events"]["sync"], [dict(status="running", agent="River", at=12),
@@ -267,8 +267,13 @@ prompt = sys.stdin.read()"""))
         task = self.store.record_integration("chat", "codex", self.key, 1, [dict(check, outcome="failed")])
         self.assertIsNone(self.view()["review"])
         self.store.revise(task, "focused", self.plan)
-        self.assertEqual(self.view()["times"], {})
-        self.assertEqual(self.view()["state"], "pending")
+        updated = self.view()
+        self.assertEqual(updated["times"], data["times"])
+        self.assertEqual(updated["events"], data["events"])
+        self.assertEqual(updated["changes"], {"sync": "retained"})
+        self.assertEqual(updated["state"], "integrating")
+        self.assertEqual(updated["history"][0]["steps"], {"sync": "done"})
+        self.assertIsNone(updated["history"][0]["verdict"])
 
     def test_fallback_even_if_card_host_cannot_render(self):
         self.rpc("initialize", capabilities={"extensions": {"io.modelcontextprotocol/ui": {}}})
@@ -486,3 +491,44 @@ prompt = sys.stdin.read()"""))
                 finally:
                     server.shutdown()
                     thread.join()
+
+    def test_local_worker_transcripts(self):
+        from delegate import thread_key
+        from datetime import datetime, timezone
+        for client, name in (("codex", "/root/one"), ("claude", "worker1")):
+            with self.subTest(client=client), tempfile.TemporaryDirectory() as tmp, patch.dict(
+                    os.environ, CODEX_HOME=tmp, CLAUDE_CONFIG_DIR=tmp, DELEG8R_TRANSCRIPTS="1"):
+                thread = thread_key(client, "parent")
+                key = self.store.create_task(thread, client, "focused", self.plan)["id"]
+                for state in ("running", "done"):
+                    self.store.report(thread, client, key, 1, "sync", state, "ok", agent_name=name)
+                now = datetime.fromtimestamp(self.store.db.execute(
+                    "SELECT min(created) FROM activity WHERE task_id=? AND kind='step'", (key,)
+                ).fetchone()[0], timezone.utc)
+                if client == "codex":
+                    path = Path(tmp) / "sessions" / now.strftime("%Y/%m/%d") / "rollout-test.jsonl"
+                    rows = [dict(type="session_meta", payload=dict(parent_thread_id="parent",
+                                 agent_path=name, id="child")), dict(type="turn_context", payload=dict(model="gpt-6"))]
+                    for count in (5, 10):
+                        rows.append(dict(type="event_msg", payload=dict(type="token_count", info=dict(
+                            total_token_usage=dict(input_tokens=count, output_tokens=2, cached_input_tokens=4)))))
+                else:
+                    path = Path(tmp) / "projects/p/parent/subagents/agent-worker1.jsonl"
+                    rows = [dict(type="assistant", sessionId="parent", agentId=name,
+                                 message=dict(id="m1", model="sonnet", usage=dict(input_tokens=4, output_tokens=2,
+                                              cache_creation_input_tokens=2, cache_read_input_tokens=4)))] * 2
+                path.parent.mkdir(parents=True)
+                payload = "".join(json.dumps(dict(row, timestamp=now.isoformat(), text="PRIVATE"))+"\n" for row in rows)
+                path.write_text(payload.replace("parent", "unrelated"))
+                def usage():
+                    return self.store.usage_summary(thread, client, key)
+                self.assertFalse(usage()["workers"])
+                path.write_text(payload)
+                with patch.dict(os.environ, DELEG8R_TRANSCRIPTS="0"):
+                    self.assertFalse(usage()["workers"])
+                summary = usage()
+                self.assertEqual(summary["workers"]["known_tokens"], 12)
+                self.assertEqual(summary["workers"]["cached_input_tokens"], 4)
+                self.assertNotIn("PRIVATE", json.dumps(summary))
+                self.assertEqual(summary["worker_sessions"][0]["models"], ["gpt-6" if client=="codex" else "sonnet"])
+                self.assertEqual(usage(), summary)

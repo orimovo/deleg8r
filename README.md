@@ -83,7 +83,7 @@ deleg8r monitor
 deleg8r monitor --tail 50 --once
 ```
 
-`stats` opens a dashboard with bar charts for prompt routes, task tiers and status, clients, worker modes, and reported agent names. Use Left/Right, Tab, or 1–8 to switch charts, Up/Down to scroll, and R to reload. Existing tasks are included. Prompt route counts start when the updated hooks run. Tabs 7 and 8 break down measured input, output, and cached input tokens by phase and tool calls by name and source. Cached input is part of the input total. Deleg8r records its own model usage when the provider reports it and counts calls to its MCP tools. Native worker counts appear when a worker or host includes cumulative `usage` in a step report. Missing data and activity from before collection began are not estimated.
+`stats` opens a dashboard with bar charts for prompt routes, task tiers and status, clients, worker modes, and reported agent names. Use Left/Right, Tab, or 1–8 to switch charts, Up/Down to scroll, and R to reload. Existing tasks are included. Prompt route counts start when the updated hooks run. Tabs 7 and 8 break down measured input, output, and cached input tokens by phase and tool calls by name and source. Cached input is part of the input total. Deleg8r records its own model usage when the provider reports it and counts calls to its MCP tools. Native worker counts come from cumulative step reports or matching local worker sessions. Missing data and activity from before collection began are not estimated.
 
 `monitor` shows a live timeline of routes, plans, revisions, and worker handoffs. Use Up/Down to inspect events, End to return to the latest event, Space to pause or resume, and F to cycle event filters. Press G on a prompt, plan, or step event to follow its task graph. On a prompt, the graph waits for the linked plan. The graph uses plan dependencies to connect work nodes, shows agent names and current status, and draws observed MCP and memory read/write paths when calls carry a task ID. Pass both `task_id` and `step_id` to `remember` or `recall` to link the call to a worker node. The graph shows call metadata without memory contents. Press G again to return to the timeline. Both views quit with Q.
 
@@ -178,6 +178,27 @@ Use one or two steps. Findings are numbered from `f1` in order of first appearan
 
 The card identifies the model requested from the CLI for that revision or the coordinator that supplied the proposal. Include `coordinator_model` inside the proposal when known. Each worker reports its own `agent_model` separately. Never infer it from the planner or coordinator.
 
+### Add work to a live plan
+
+Call `append` with the current task ID, thread, revision and turn. Send only the additions. This example adds a step, one acceptance criterion to an existing step and a plan-wide check.
+
+```json
+{
+  "thread": "<thread>", "task_id": "<task-id>", "revision": 1, "turn": "<turn>",
+  "steps": [{"id":"retry","brief":"Retry the failed upload","mode":"write",
+             "paths":["src/upload.py"],"needs":["sync"],"done_when":"The upload resumes"}],
+  "criteria": [{"step_id":"sync","id":"offline","text":"Edits made offline survive a restart"}],
+  "checks": [{"id":"replay","scenario":"Replay the same upload twice",
+              "expected":"Only one copy exists","required":"yes","finding":""}]
+}
+```
+
+Each collection is optional. Supply at least one addition. Existing steps, results, running workers and revision numbers stay intact. New steps follow the usual path and dependency rules. Each criterion creates a required unchecked matrix row linked to the step. A signed-off step keeps its evidence while the new criterion waits for verification. Relay additions to workers already running.
+
+The coordinator can post `integration` with `thread`, `task_id`, `revision` and `tests`. Each result has `check_ids`, `snapshot`, `evidence` and an outcome of `running`, `passed`, `failed` or `not_run`. Report the actual result before review. A new addition invalidates the previous final verdict. Repeated IDs and concurrent changes reject the entire append. Fetch `status` and retry only the missing items.
+
+Append accepts up to four steps, eight criteria and eight checks per call. Extended plans can contain up to 32 steps and 64 matrix rows. Report results in batches of up to eight. Concurrency limits still apply.
+
 ### Planner calls
 
 The MCP runs locally. Uncached model triage can send up to 2,000 characters of the prompt through the registered client's CLI. Planning and revision can send task details, findings, project hints, recalled notes and prior work. Complex review can also send evidence. Check that the model destination is approved for the data involved. Hook trust alone does not establish this.
@@ -230,7 +251,9 @@ deleg8r transcript --limit 50
 deleg8r transcript --for-llm > optimisation.json
 ```
 
-`usage` shows measured model phases, coordination totals, worker totals by reported name and step coverage. Add `--task TASK_ID` for one task across revisions. `step_tokens.complete` counts steps with both input and output. A tool-only report is partial. Counts exclude native host chat and any worker usage the host cannot supply.
+`usage` shows measured model phases, coordination totals, worker totals by reported name and step coverage. Add `--task TASK_ID` for one task across revisions. `step_tokens.complete` counts steps with both input and output. A tool-only report is partial. The native host chat is excluded. Task usage includes `revision_comparison` with time to last recorded activity, sign-offs, measurement coverage, known worker tokens and cached input. Compare like workloads with similar coverage. Cached tokens are included in input.
+
+On worker completion and when reading usage, transcripts or exports, deleg8r checks local Codex and Claude worker logs for missing counters. It matches the parent chat, native worker path or nickname (Claude agent ID), and execution window. Use a fresh worker per step. It skips ambiguous matches and local coordinator steps. Codex cumulative totals count once. Claude message IDs are deduplicated and cached input is included. `worker_sessions` records measured model names and elapsed milliseconds. Only metadata and counters are saved from native logs. Set `DELEG8R_TRANSCRIPTS=0` in the MCP or CLI environment to disable automatic collection.
 
 `transcript` reconstructs a local event timeline from recorded metadata. The event limit applies to the newest events, with the summary covering the whole chat. Task numbers are local to the displayed window. MCP measurements start when the new server runs. Each call records elapsed milliseconds and the UTF-8 size of the result text alongside existing call metadata. Model time can be part of tool time. Response size helps locate oversized results but cannot establish token cost.
 
@@ -274,7 +297,7 @@ Calls and tokens default to unlimited. They cover deleg8r model attempts per cli
 
 ## Coordinator and workers
 
-For focused and complex work the main chat scouts, coordinates, integrates and checks results. Dispatch each ready step to a fresh native worker without inherited chat. Workers stay within their assigned paths and do not delegate. Every new plan or revision needs a worker. If the planner returns no steps, Deleg8r adds one read-only verification step without calling the model again.
+For focused and complex work the main chat scouts, coordinates, integrates and checks results. Dispatch each ready step to a fresh native worker without inherited chat. Workers stay within their assigned paths and do not delegate. Dispatch only new or reopened steps. If the planner returns no steps, Deleg8r adds one read-only verification step without calling the model again.
 
 Use `handoff` with `thread`, `task_id`, `revision` and a ready `step_id`. Add `memory_query` only for notes approved for this worker. For example, `"memory_query": "parser precedence"` searches local thread memory and includes up to two matching notes, each with at most 300 characters of text. A blank or omitted query includes no notes. Notes are shared within a thread across tasks. Check relevance before forwarding. The packet includes only direct dependency evidence (up to 240 characters each). Send the packet and applicable check rows to the worker. Fetch a full note with `recall` if a clipped constraint needs clarification.
 
@@ -297,6 +320,8 @@ If dispatch fails or neither source identifies the model, report `blocked` with 
 | Prompt routing | Greetings, acknowledgements, short status and continuation messages, and typo-only prompts take the local fast path. Short single questions, confirmations and clear requests like “Could you refactor the parser?” can also route locally. Mixed questions and standalone benchmark questions still use model triage. Explicit work orders starting with implement, refactor, benchmark, optimise, optimize, debug or audit also skip model triage. Explicit delegation opt-outs like ‘do not delegate’ stay direct. Identical trimmed prompts reuse a one-hour cache scoped to the thread, root and triage settings. Triage receives at most 2,000 characters with a truncation flag. A delegated route includes a one-line hypothesis or a question for a scout. |
 | `plan` or `revise` | The host brings the hypothesis and sourced findings from read-only investigation. Keep the request within 6,000 characters and supply a memory_query for targeted notes. The selected planner returns work assignments and a small matrix together. A matrix row names a scenario and expected result, whether it is required, and the finding it covers when relevant. |
 | `report` | A worker's progress can include results with matrix IDs, a code snapshot, an outcome, command or manual-check evidence, and an optional baseline. One result can cover several rows when the same evidence establishes the same outcome for each. |
+| `append` | Add unchecked steps, criteria or checks without calling the planner or starting a new revision. |
+| `integration` | The host posts running checks and results while working. |
 | `review` | The host bundles final integration evidence and any final test results. The server checks finished steps and current passing results for all required rows locally. It asks the selected model for additional review on complex tasks after those checks pass. |
 
 The native host dispatches workers and relays progress. The configured edit hooks gate common native file-edit tools in the routed chat until a valid plan for the turn has a named dispatch or documented blocker. Other execution surfaces, including shell commands and changes in worker sessions with a separate identity, may still be available under the host's permissions. The hook is a workflow checkpoint. Keep scouts read-only and use your host's permission settings for enforcement across execution surfaces.
@@ -305,7 +330,9 @@ Pass the turn identifier from the hook context when planning or revising. Keep d
 
 An exact continuation such as `keep going` or `proceed with the existing plan` can reuse a current dispatch plan through `revise`. This keeps the revision, evidence and running steps intact without a model call. A changed tier, hypothesis, findings, or memory lookup requires planning. The planner receives the steering request, compact scope, current checks, deduplicated test evidence and relevant sources. It can return only new or changed checks. The server merges them before validating required coverage.
 
-When requirements change, revise the plan. Existing matrix rows carry forward unless superseded. An unchanged row keeps its last result, but final review requires a matching snapshot. Use an identifier for the code actually tested, including uncommitted content. The MCP records the host's test evidence and snapshot claims. Run tests through the native host or CI and include actual output or an artifact reference. Missing, failed, skipped and stale required checks leave the task unverified.
+Use `append` for additions. Use `revise` for replacements or removals. An identical completed assignment with all dependencies retained keeps its original evidence and timing. Pass `rerun` with step IDs to reopen work and its dependents. A plain continuation with `rerun` does this locally. The card shows the latest 20 archived revisions and the task export includes full history from this upgrade onward.
+
+Existing matrix rows carry forward unless superseded. An unchanged row keeps its last result, but final review requires a matching snapshot. Use an identifier for the code actually tested, including uncommitted content. The MCP records the host's test evidence and snapshot claims. Run tests through the native host or CI and include actual output or an artifact reference. Missing, failed, skipped and stale required checks leave the task unverified.
 
 ## Compare triage usage
 
