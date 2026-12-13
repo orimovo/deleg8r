@@ -32,14 +32,16 @@ def snapshot(db, task_id, owner=None):
         reports = json.loads(row["reports"])
         tests = json.loads(row["results"] or "{}")
         started = None
-        times = {}
+        times, events = {}, {}
         for event in db.execute(
-            """SELECT kind,created,step_id,detail FROM activity
+            """SELECT kind,created,step_id,detail,agent_name FROM activity
                WHERE task_id=? AND revision=? ORDER BY id""", key
         ):
             if event["kind"] in ("plan", "revise"):
                 started = event["created"]
             elif event["kind"] == "step":
+                events.setdefault(event["step_id"], []).append(
+                    dict(status=event["detail"], agent=event["agent_name"], at=event["created"]))
                 clock = times.setdefault(event["step_id"], {})
                 if event["detail"] == "running":
                     clock.update(start=event["created"], end=None)
@@ -60,7 +62,7 @@ def snapshot(db, task_id, owner=None):
             state = review["result"]["verdict"]
         return dict(id=task_id, client=row["client"], tier=row["tier"], revision=row["revision"],
                     goal=plan.get("goal", task_id), steps=plan["steps"], checks=plan.get("test_matrix", []),
-                    reports=reports, tests=tests, times=times, started=started, review=review,
+                    reports=reports, tests=tests, times=times, events=events, started=started, review=review,
                     state=state, done=states.count("done"))
 
 

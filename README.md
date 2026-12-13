@@ -53,6 +53,8 @@ The server listens on 127.0.0.1 only. By default anyone with local access can re
 
 In hosts that advertise [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview), `plan`, `revise` and `status` provide a live card in the conversation. Reopen it by asking for the task's status. The card reads that task through MCP even when the browser server is off. The host controls rendering, visibility and pinning. Text-only hosts receive structured progress and the hook asks the coordinator to post a checklist.
 
+The card and dashboard show the running or blocked step in detail, with finished steps folded to one line. Open a step for its brief, result, tool calls and activity; wide dashboard windows show these in a side panel. A blocked plan offers **Retry step** and **Revise plan**. They post the request into the chat when the host supports it, and otherwise give you the text to copy.
+
 Both views show the current revision, dependencies, acceptance criteria, reported agent, evidence, verification results and review snapshot. Include `changed_paths` in a step report to list up to 50 files actually changed. Assignments are shown separately. Times come from recorded events. Step duration starts at the latest running event and stops at sign-off or blockage. Revision time runs until a complete review. A checked step alone does not complete the plan.
 
 ## View delegation activity

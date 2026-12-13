@@ -11,7 +11,7 @@ button,input{font:inherit;color:inherit;border-radius:8px;padding:10px 12px;bord
 button{cursor:pointer}
 button:hover{border-color:#6960da}
 :focus-visible{outline:3px solid #9189ff}
-header,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 header{padding:16px 24px;background:white;border-bottom:1px solid #e3e5ee}
 strong{font-size:20px;letter-spacing:-1px}
 .logo{font:bold 24px/32px system-ui;text-align:center;background:#5646ca;color:white;border-radius:10px;width:32px}
@@ -27,78 +27,124 @@ nav button{display:block;text-align:left;width:100%;background:none;border:1px s
 nav span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 nav small{color:#b9bfdc}
 nav [aria-current=true]{background:#403d71;border-color:#7c73da}
-main,form{width:100%;max-width:980px;margin:0 auto;padding:clamp(18px,4vw,52px);overflow-wrap:anywhere}
-form{max-width:400px}
+main,form{width:100%;max-width:860px;margin:0 auto;overflow-wrap:anywhere;min-width:0}
+form{max-width:400px;padding:32px}
 form button{background:#5546cb;color:white;margin-top:14px}
 small,.sub{color:#656a80;font-size:13px}
 .label{font-size:11px;font-weight:700;letter-spacing:1.3px;text-transform:uppercase}
-h1{font-size:clamp(20px,2vw,29px);line-height:1.3;letter-spacing:-.6px;margin:12px 0 20px}
-h2{font-size:16px;margin:24px 0 10px}
-p{margin:7px 0;white-space:pre-wrap}
-.pill{background:#edeef5;color:#565d79;font-size:12px;font-weight:650;padding:3px 9px;border-radius:20px;text-transform:capitalize}
-.running{background:#edeaff;color:#5342c2}
-.done,.passed,.complete{background:#d9f6e9;color:#156846}
-.blocked,.failed,.needs_work{background:#ffe7de;color:#a83413}
-.track{height:7px;background:#dfe2ed;border-radius:8px;overflow:hidden;margin-top:10px}
-.track div{background:#6757d5;height:100%}
-.box{border:1px solid #dfe2ed;background:white;border-radius:12px;margin-bottom:10px;padding:16px 18px}
-.end{margin-left:auto;font-variant-numeric:tabular-nums}
-code{font-size:12px;background:#f0f1f6;border-radius:5px;padding:3px 6px}
-summary{cursor:pointer;color:#5246ad;font-weight:600;font-size:13px;margin-top:8px}
+h1{font-size:20px;line-height:1.25;letter-spacing:-.2px;margin:0}
+h2{font-size:14px;margin:0}
+p{margin:0;white-space:pre-wrap}
+code{font-size:12px;border-radius:5px;padding:2px 6px}
 [data-mode=card] aside{display:none}
 [data-mode=card] #layout{display:block;min-height:0}
-[data-mode=card] main,[data-mode=card] header{padding:12px}
-[data-mode=card] h1{font-size:18px}
-@media(max-width:740px){
-#layout{display:block}
-aside{padding:12px 16px}
-nav{max-height:145px}
-header{padding:12px}
-.box{padding:12px}
-}
-:root{color-scheme:light dark;--surface:var(--color-background-primary,light-dark(#fff,#202124));--ink:var(--color-text-primary,light-dark(#21243a,#eeeef1));--muted:var(--color-text-secondary,light-dark(#62677c,#b4b6c1));--line:var(--color-border-secondary,light-dark(#dfe2ed,#404149));--accent:var(--color-text-info,light-dark(#5445c3,#aea6ff));--soft:color-mix(in srgb,var(--ink) 7%,transparent)}
+:root{color-scheme:light dark;--surface:var(--color-background-primary,light-dark(#fff,#202124));--ink:var(--color-text-primary,light-dark(#21243a,#eeeef1));--muted:var(--color-text-secondary,light-dark(#5d6175,#b4b6c1));--line:var(--color-border-secondary,light-dark(#dfe2ed,#404149));--accent:var(--color-text-info,light-dark(#4735b8,#aea6ff));--good:var(--color-text-success,light-dark(#14664a,#78d9b0));--bad:var(--color-text-danger,light-dark(#a8321a,#ffa08b));--warn:var(--color-text-warning,light-dark(#85540a,#f0c36d));--soft:color-mix(in srgb,var(--ink) 6%,transparent)}
 body{color:var(--ink);background:light-dark(#f5f6fa,#17181b);font-family:var(--font-sans,system-ui,sans-serif)}
-header,.box,button,input{background:var(--surface);border-color:var(--line)}
-small,.sub{color:var(--muted)}
-code,.track,.pill{background:var(--soft);color:var(--muted)}
-summary{color:var(--accent)}
+header,button,input,#detail{background:var(--surface);border-color:var(--line)}
+small,.sub{color:var(--muted);font-size:12px}
+code{background:var(--soft);color:var(--muted)}
+#feed{--tone:var(--good);color:var(--tone)}
+#feed.off{--tone:var(--bad)}
+main{display:flex;flex-direction:column;gap:18px;padding:26px 32px}
+.hero{display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px;border-radius:14px}
+.hero>div:first-child{flex:1;min-width:200px;display:flex;flex-direction:column;gap:6px}
+.hero.alert{padding:10px 14px;border:1px solid var(--bad);background:color-mix(in srgb,var(--bad) 13%,transparent)}
+.hero.alert .need{color:var(--bad);background:none;padding:0}
+.hero button{padding:5px 12px;font-weight:600;background:transparent;border-color:var(--bad)}
+.hero button.primary{background:var(--bad);color:var(--surface)}
+.prompt{flex-basis:100%;font-size:12px;user-select:all}
+.meta{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.need,.pill,.chip{display:inline-flex;align-items:center;gap:5px;font-size:12px;border-radius:20px;white-space:nowrap}
+.need{font-weight:700;padding:3px 10px 3px 8px;background:var(--soft)}
+.ring{flex:none;position:relative;width:56px;height:56px}
+.ring b{position:absolute;inset:0;display:grid;place-items:center;color:var(--tone);font-size:14px}
+.goal{color:var(--muted);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.done,.passed,.complete{--tone:var(--good)}
 .running{--tone:var(--accent)}
-.done,.complete,.passed,#feed{--tone:var(--color-text-success,light-dark(#18714d,#78d9b0))}
-.blocked,.failed,.needs_work,#feed.off{--tone:var(--color-text-danger,light-dark(#ae381c,#ffa08b))}
-#feed,#feed.off{color:var(--tone)}
-.pill:is(.running,.done,.complete,.passed,.blocked,.failed,.needs_work){color:var(--tone);background:color-mix(in srgb,var(--tone) 12%,transparent)}
-.running:before{content:"";display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin-right:5px;animation:pulse 1.6s infinite}
-.track div{background:var(--accent)}
+.blocked,.failed,.needs_work{--tone:var(--bad)}
+.pending,.waiting{--tone:var(--muted)}
+.tone{color:var(--tone)}
+.warn{color:var(--warn)}
+.label{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
+.next{margin:0 0 6px 40px;display:flex;gap:6px;align-items:center;font-size:12px;font-weight:700;color:var(--muted)}
+.step{display:grid;grid-template-columns:28px minmax(0,1fr);gap:12px}
+.rail{display:flex;flex-direction:column;align-items:center}
+.dot{width:28px;height:28px;margin-top:5px;border-radius:50%;border:2px solid var(--tone);background:color-mix(in srgb,var(--tone) 14%,transparent);color:var(--tone);display:grid;place-items:center;flex:none}
+.rail i{flex:1;width:2px;min-height:6px;background:var(--line)}
+.step:last-child>.rail i{display:none}
+.box{min-width:0;border-radius:12px;border:1px solid transparent;background:var(--soft);margin-bottom:10px}
+.step[data-state=pending]>.box{background:none;border-color:var(--line)}
+.step[data-state=running]>.box{border-color:var(--accent)}
+.step[data-state=blocked]>.box{border-color:var(--bad)}
+.head{display:block;width:100%;text-align:left;background:none;border:0;border-radius:inherit;padding:9px 14px}
+.head:hover{background:var(--soft)}
+.top{display:flex;align-items:center;gap:8px}
+.top b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pill{font-weight:700;padding:2px 9px;color:var(--tone);background:color-mix(in srgb,var(--tone) 13%,transparent);font-variant-numeric:tabular-nums}
+.line{display:-webkit-box;margin-top:3px;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.chip{border:1px solid var(--line);border-radius:8px;padding:2px 8px;color:var(--muted)}
+.chip.sub-agent{color:var(--accent)}
+.chip.signed{color:var(--good)}
+.chip.warn{color:var(--warn)}
+.chevron{color:var(--muted);display:flex;transition:transform .25s ease}
+.open>.head .chevron{transform:rotate(180deg)}
+.compact:not(.open)>.head :is(.line,.chips){display:none}
+.fold{display:grid;grid-template-rows:0fr;opacity:0;visibility:hidden;transition:grid-template-rows .3s cubic-bezier(.2,.7,.2,1),opacity .25s ease,visibility .3s}
+.fold>div{overflow:hidden;min-height:0}
+.open>.fold{grid-template-rows:1fr;opacity:1;visibility:visible}
+.body{margin:0 14px;padding:10px 0 12px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:10px;overflow-wrap:anywhere}
+.body h3{font-size:12px;margin:0 0 3px;color:var(--muted);display:flex;gap:6px;align-items:center}
+.body h3 span+span{margin-left:auto;font-weight:500}
+.bar{display:grid;grid-template-columns:110px minmax(0,1fr) 32px;gap:10px;align-items:center;font-size:12px}
+.bar span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.bar i{display:block;height:8px;border-radius:4px;background:var(--line)}
+.bar i i{background:var(--accent)}
+.bar span:last-child{text-align:right;font-variant-numeric:tabular-nums}
+.event{display:flex;gap:8px;align-items:center;font-size:12px}
+.event i{width:8px;height:8px;border-radius:50%;background:var(--tone);flex:none}
+.event span{flex:1;min-width:0}
+.checks>.head{display:flex;align-items:center;gap:10px;padding:6px 0;font-weight:700}
+.checks>.head span:first-of-type{flex:1}
+.dots{display:flex;gap:4px}
+.dots i{width:16px;height:6px;border-radius:3px;background:var(--line)}
+.dots i:is(.passed,.failed,.blocked){background:var(--tone)}
+.list{border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.list .item+.item{border-top:1px solid var(--line)}
+.item>.head{display:flex;align-items:center;gap:12px}
+.item>.head .text{flex:1;min-width:0;display:flex;flex-direction:column}
+.picked>.head{background:color-mix(in srgb,var(--accent) 15%,transparent);box-shadow:inset 0 0 0 2px var(--accent)}
+.wide .chevron{transform:rotate(-90deg)}
+.wide .picked .chevron{color:var(--accent)}
+#detail{display:none;border-left:1px solid var(--line);padding:26px;flex-direction:column;gap:12px;overflow:auto;overflow-wrap:anywhere}
+#detail .body{margin:0;padding:12px 0 0}
+#layout.wide{grid-template-columns:280px minmax(0,1fr) 400px}
+#layout.wide #detail{display:flex}
 #loading{padding:16px;max-width:940px;margin:auto}
 #loading i{display:block;height:12px;margin:10px 0;border-radius:6px;background:linear-gradient(100deg,var(--soft) 30%,var(--line),var(--soft) 70%) 100% 0/250% 100%;animation:shimmer 1.6s infinite}
 #loading i:first-child{width:64%}
 #loading i:last-child{width:80%}
 [data-mode=card] body{background:var(--surface);font-size:13px}
-[data-mode=card] header{padding:6px 12px;gap:6px;border:0}
+[data-mode=card] header{padding:6px 14px;gap:6px;border:0}
 [data-mode=card] header :is(.logo,.sub){display:none}
 [data-mode=card] strong{font-size:13px;letter-spacing:0}
-[data-mode=card] main{padding:0 12px 10px}
-[data-mode=card] h1{font-size:15px;letter-spacing:-.2px;margin:4px 0 8px}
-[data-mode=card] .track{height:4px;margin:6px 0}
-[data-mode=card] .row{gap:6px}
-[data-mode=card] :is(.pill,small,.sub,#feed){font-size:11px}
-[data-mode=card] .box{padding:7px 9px;margin:4px 0;border-radius:var(--border-radius-md,8px)}
-.box>summary,.group>summary{margin:0;color:inherit;font-weight:400}
-.box>summary:hover,.group>summary:hover{color:var(--accent)}
-.box>summary .row{display:inline-flex;width:calc(100% - 20px);vertical-align:middle}
-.group>summary{font-weight:600;padding:6px 0}
-.toolbar{margin:8px 0}
-.toolbar button{padding:3px 9px;font-size:12px;border-radius:14px}
-.toolbar button[aria-pressed=true]{color:var(--accent);border-color:currentColor;background:var(--soft)}
-[data-active=true] .step:not([data-state=running],[data-state=blocked]){display:none}
-[data-state=running]{border-color:var(--accent)}
-[data-state=blocked]{border-color:var(--color-text-danger,#d36b52)}
-.arrive{animation:arrive .28s ease-out}
-.changed{animation:pickup .65s ease-out}
-@keyframes arrive{from{opacity:0;transform:translateY(5px)}}
-@keyframes pickup{30%{transform:translateY(-3px);box-shadow:0 4px 14px var(--soft);background:color-mix(in srgb,var(--accent) 12%,var(--surface))}}
+[data-mode=card] #feed{font-size:11px}
+[data-mode=card] main{padding:2px 14px 12px;gap:12px}
+[data-mode=card] h1{font-size:17px}
+[data-mode=card] .ring{width:44px;height:44px}
+[data-mode=card] .goal{-webkit-line-clamp:2}
+[data-mode=card] .line{-webkit-line-clamp:1}
+[data-mode=card] .box{margin-bottom:8px}
+.changed>.box{animation:pickup .65s ease-out}
+@keyframes pickup{30%{transform:translateY(-3px);box-shadow:0 4px 14px var(--soft)}}
 @keyframes shimmer{to{background-position:-60% 0}}
-@keyframes pulse{50%{opacity:.35}}
+@media(max-width:740px){
+#layout{display:block}
+aside{padding:12px 16px}
+nav{max-height:145px}
+header{padding:12px}
+main{padding:16px}
+}
 @media(prefers-reduced-motion:reduce){*,:before{animation:none!important;transition:none!important}}
 </style>
 <header data-mode="web"><span class="logo">8</span><strong>deleg8r</strong><span class="sub">/ Plans</span><span role="status" id="feed">Connecting…</span></header>
@@ -107,6 +153,7 @@ summary{color:var(--accent)}
 <div id="layout" hidden>
 <aside><div class="label" id="count">Plans</div><input type="search" placeholder="Find a goal or task ID" aria-label="Search plans"><nav></nav></aside>
 <main></main>
+<section id="detail" aria-label="Selected item" aria-live="polite"></section>
 </div>
 <script>
 'use strict';
@@ -123,9 +170,6 @@ function element(parent, tag, text, cls='') {
   parent.append(node);
   return node;
 }
-function state(parent, value) {
-  element(parent, 'span', value.replaceAll('_',' '), 'pill '+value);
-}
 function stamp(time) {
   return time == null ? 'Time unknown' : new Date(time*1000).toLocaleString();
 }
@@ -133,10 +177,6 @@ function duration(start, end) {
   if (start == null) return 'Time unknown';
   const s = Math.max(0, Math.floor((end ?? Date.now()/1000) - start));
   return [s>=3600 ? Math.floor(s/3600)+'h' : '', s>=60 ? Math.floor(s/60)%60+'m' : '', s%60+'s'].filter(Boolean).join(' ');
-}
-function elapsed(parent, start, end) {
-  const node = element(parent,'span',duration(start,end),'end sub');
-  if (start != null && end == null) node.dataset.start = start;
 }
 setInterval(() => document.querySelectorAll('[data-start]').forEach(n => {
   n.textContent = duration(Number(n.dataset.start), null);
@@ -146,142 +186,348 @@ function status(message, error=false) {
   feed.textContent = message;
   feed.classList.toggle('off',error);
 }
-let lastTask, activeOnly=false;
+const ICONS = {
+  done:'M20 6L9 17l-5-5', running:'M21 12a9 9 0 1 1-6.2-8.6',
+  pending:'M12 3a9 9 0 1 0 .01 0M12 7.5V12l3 2',
+  blocked:'M10.3 4L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 4a2 2 0 0 0-3.4 0zM12 9.5v4M12 17.2v.1',
+  passed:'M12 3a9 9 0 1 0 .01 0M8 12.3l2.8 2.8L16.2 9.6', failed:'M12 3a9 9 0 1 0 .01 0M9 9l6 6M15 9l-6 6',
+  none:'M12 3a9 9 0 1 0 .01 0M8 12h8', sub:'M12 8V4.5H9M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zM2 14h2M20 14h2M9 13v2M15 13v2',
+  main:'M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z', model:'M6 6h12v12H6zM9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5',
+  unknown:'M12 3a9 9 0 1 0 .01 0M9.2 9.2a3 3 0 0 1 5.8 1c0 2-3 2.6-3 3.8M12 17.2v.1', after:'M4 4v7a4 4 0 0 0 4 4h12M15 10l5 5-5 5',
+  chevron:'M6 9l6 6 6-6', tool:'M14.7 6.3a4 4 0 0 0-5.4 5.2L3 17.8 6.2 21l6.3-6.3a4 4 0 0 0 5.2-5.4l-2.6 2.6-2.4-.6-.6-2.4z',
+  pulse:'M3 12h4l3-8 4 16 3-8h4', shield:'M12 22s8-3.8 8-10V5l-8-3-8 3v7c0 6.2 8 10 8 10zM8.8 12l2.2 2.2 4.4-4.4'
+};
+function svg(parent, tag, attrs) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [name,value] of Object.entries(attrs)) node.setAttribute(name, value);
+  parent.append(node);
+  return node;
+}
+function icon(parent, name, size=14, label) {
+  const node = svg(parent,'svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',
+    'stroke-width':2.2,'stroke-linecap':'round','stroke-linejoin':'round',style:'flex:none'});
+  if (label) { node.setAttribute('role','img'); node.setAttribute('aria-label',label); svg(node,'title',{}).textContent=label; }
+  else node.setAttribute('aria-hidden','true');
+  svg(node,'path',{d:ICONS[name]});
+  return node;
+}
+function chip(parent, name, text, cls='') {
+  const node = element(parent,'span',null,'chip '+cls);
+  icon(node,name);
+  element(node,'span',text);
+}
+function ring(parent, done, total, finished) {
+  const box = element(parent,'div',null,'ring '+(finished?'done':'running'));
+  const art = svg(box,'svg',{width:'100%',height:'100%',viewBox:'0 0 64 64',fill:'none','stroke-width':5,'stroke-linecap':'round','aria-hidden':'true'});
+  svg(art,'circle',{cx:32,cy:32,r:27,stroke:'var(--line)'});
+  const length = 2*Math.PI*27, part = finished ? 1 : done/(total||1);
+  if (part) svg(art,'circle',{cx:32,cy:32,r:27,stroke:'var(--tone)','stroke-dasharray':part*length+' '+length,transform:'rotate(-90 32 32)'});
+  const centre = element(box,'b',finished?null:done+'/'+total);
+  if (finished) icon(centre,'done',24);
+}
+const WORDS = {pending:'Waiting',running:'Running',blocked:'Blocked',done:'Done'};
+const statusOf = (task, step) => task.reports[step.id]?.status || 'pending';
+const isMainSession = name => /^Local (Claude|Codex)$/.test(name);
+const tokens = n => n >= 1000 ? (n/1000).toFixed(1)+'k' : String(n);
+const clockTime = t => new Date(t*1000).toLocaleTimeString();
+
+let lastTask, picked, opened = new Set();
+const wide = () => !card && matchMedia('(min-width:1100px)').matches;
+
+function block(parent, title) {
+  const node = element(parent,'div');
+  if (title) element(node,'h3',title);
+  return node;
+}
+function stepDetails(parent, task, step) {
+  const report = task.reports[step.id] || {}, status = report.status || 'pending';
+  const body = element(parent,'div',null,'body');
+  element(block(body,'Brief'),'p',step.brief || 'No brief recorded');
+  if (report.evidence) element(block(body,status==='blocked'?'What is wrong':status==='done'?'Result':'Latest note'),'p',report.evidence);
+  if (step.done_when) element(block(body,'Done when'),'p',step.done_when);
+  if (step.needs?.length) element(block(body,'Depends on'),'p',step.needs.join(', '));
+  if (report.changed_paths?.length) {
+    const files = element(block(body,'Changed files'),'div',null,'meta');
+    for (const path of report.changed_paths) element(files,'code',path);
+  }
+  const usage = report.usage, tools = [...(usage?.tools || [])].sort((a,b)=>b.calls-a.calls);
+  const calls = block(body), head = element(calls,'h3');
+  icon(head,'tool');
+  element(head,'span',usage ? 'Tool calls · '+tools.reduce((n,t)=>n+t.calls,0) : 'Tool calls');
+  if (usage) element(head,'span',tokens(usage.input_tokens)+' in · '+tokens(usage.output_tokens)+' out');
+  const most = Math.max(1,...tools.map(t=>t.calls));
+  for (const tool of tools) {
+    const row = element(calls,'div',null,'bar');
+    element(row,'span',tool.name).title = tool.name;
+    element(element(row,'i'),'i').style.width = 100*tool.calls/most+'%';
+    element(row,'span',tool.calls);
+  }
+  if (!tools.length) element(calls,'small',usage ? 'No tool calls reported' : status==='pending' ? 'None yet. This step has not started.' : 'Not reported');
+  const events = task.events?.[step.id] || [];
+  if (events.length) {
+    const log = block(body), title = element(log,'h3');
+    icon(title,'pulse');
+    element(title,'span','Activity');
+    for (const event of events) {
+      const row = element(log,'div',null,'event '+event.status);
+      element(row,'i');
+      element(row,'span',[WORDS[event.status]||event.status,event.agent].filter(Boolean).join(' · '));
+      element(row,'small',clockTime(event.at)).title = stamp(event.at);
+    }
+  }
+}
+function checkDetails(parent, task, check) {
+  const result = task.tests[check.id], body = element(parent,'div',null,'body');
+  element(block(body,'Passes when'),'p',check.expected || check.scenario || 'Not recorded');
+  element(block(body,'Status'),'p',(result?.outcome || 'Not run yet')+' · '+(check.required==='yes'?'Required':'Optional'));
+  if (result?.evidence) element(block(body,'Evidence'),'p',result.evidence);
+  if (result?.snapshot) element(block(body,'Checked against'),'p').append(document.createTextNode(result.snapshot));
+}
+function who(parent, task, step) {
+  const report = task.reports[step.id] || {}, clock = task.times[step.id] || {};
+  const row = element(parent,'span',null,'chips');
+  if (!report.agent_name) return report.status ? chip(row,'unknown','Agent not reported','warn') : null;
+  if (isMainSession(report.agent_name)) chip(row,'main','Main session');
+  else chip(row,'sub','Sub-agent '+report.agent_name.split('/').filter(Boolean).pop(),'sub-agent');
+  row.lastChild.title = report.agent_name;
+  if (report.agent_model) chip(row,'model',report.agent_model);
+  else chip(row,'unknown','Model not reported','warn');
+  if (report.status==='done' && clock.end!=null) chip(row,'passed','Signed '+clockTime(clock.end),'signed');
+}
+// A disclosure: inline fold on narrow layouts, selection plus side panel on wide ones.
+function toggle(box, button, key, details) {
+  box.dataset.key = button.dataset.key = key;
+  const panel = () => {
+    const detail = $('#detail');
+    detail.replaceChildren();
+    element(detail,'div',key.startsWith('check/')?'Check':'Step','label sub');
+    element(detail,'h1',key.slice(key.indexOf('/')+1));
+    details(detail);
+  };
+  if (wide()) {
+    const on = picked===key;
+    box.classList.toggle('picked',on);
+    button.setAttribute('aria-pressed',String(on));
+    if (on) panel();
+    button.onclick = () => {
+      picked = key;
+      for (const other of main.querySelectorAll('[aria-pressed]')) {
+        const on = other.dataset.key===key;
+        other.setAttribute('aria-pressed',String(on));
+        other.parentElement.classList.toggle('picked',on);
+      }
+      panel();
+    };
+    return;
+  }
+  details(element(element(box,'div',null,'fold'),'div'));
+  const set = value => {
+    box.classList.toggle('open',value);
+    button.setAttribute('aria-expanded',String(value));
+  };
+  set(opened.has(key));
+  button.onclick = () => {
+    const value = !opened.has(key);
+    opened[value?'add':'delete'](key);
+    set(value);
+  };
+}
+function stepRow(parent, task, step, before) {
+  const report = task.reports[step.id] || {}, clock = task.times[step.id] || {};
+  const status = statusOf(task,step), done = status==='done';
+  const row = element(parent,'div',null,'step '+status);
+  row.dataset.state = status;
+  const old = before?.reports[step.id];
+  if (before && (old?.status!==report.status || old?.agent_name!==report.agent_name)) row.classList.add('changed');
+  const rail = element(row,'div',null,'rail');
+  icon(element(rail,'span',null,'dot'),status,16);
+  element(rail,'i');
+  const box = element(row,'div',null,'box'+(card && (done || status==='pending') ? ' compact' : ''));
+  const head = element(box,'button',null,'head');
+  head.type = 'button';
+  const top = element(head,'span',null,'top');
+  element(top,'b',step.id);
+  const pill = element(top,'span',null,'pill');
+  icon(pill,status,14,done?'Done':undefined);
+  if (!done) element(pill,'span',WORDS[status]||status);
+  if (clock.start!=null && (clock.end!=null || status==='running')) {
+    const time = element(pill,'span',duration(clock.start,clock.end));
+    if (clock.end==null) time.dataset.start = clock.start;
+  }
+  icon(element(top,'span',null,'chevron'),'chevron',16);
+  element(head,'span',report.evidence || step.brief || '','line');
+  who(head,task,step);
+  toggle(box,head,'step/'+step.id,target=>stepDetails(target,task,step));
+}
+function timeline(task, before) {
+  const list = element(main,'div',null,'timeline');
+  const over = step => statusOf(task,step)==='done';
+  for (let i=0; i<task.steps.length;) {
+    let j = i;
+    while (card && j<task.steps.length && over(task.steps[j])) j++;
+    if (j-i>1) {
+      const group = task.steps.slice(i,j), row = element(list,'div',null,'step done');
+      const rail = element(row,'div',null,'rail');
+      icon(element(rail,'span',null,'dot'),'done',16);
+      element(rail,'i');
+      const box = element(row,'div',null,'box compact'), head = element(box,'button',null,'head');
+      head.type = 'button';
+      const top = element(head,'span',null,'top');
+      element(top,'b',group.length+' steps finished');
+      icon(element(top,'span',null,'chevron'),'chevron',16);
+      element(head,'span',group.map(s=>s.id).join(', '),'line');
+      toggle(box,head,'group/'+group[0].id,target=>{
+        const inner = element(target,'div',null,'body');
+        for (const step of group) stepRow(inner,task,step,before);
+      });
+      i = j;
+      continue;
+    }
+    const step = task.steps[i++];
+    if (statusOf(task,step)==='pending' && step.needs?.some(id=>task.reports[id]?.status!=='done')) {
+      const next = element(list,'div',null,'next');
+      icon(next,'after',13);
+      element(next,'span','Starts after '+step.needs.join(', '));
+    }
+    stepRow(list,task,step,before);
+  }
+}
+function headline(task) {
+  const total = task.steps.length, at = status => task.steps.findIndex(s=>statusOf(task,s)===status);
+  const blocked = at('blocked'), running = at('running'), verdict = task.review?.result.verdict;
+  if (verdict==='complete') return {title:'Done in '+duration(task.started,task.review.created), need:'Nothing needs you', finished:true};
+  if (blocked>=0) {
+    const step = task.steps[blocked];
+    return {title:'Stopped at step '+(blocked+1)+' of '+total, need:step.id+' needs you', alert:true, step:step.id};
+  }
+  if (verdict) return {title:'Review: '+verdict.replaceAll('_',' '), need:'Needs you', alert:true,
+    reason:task.review.result.finding || task.review.evidence};
+  if (running>=0) return {title:'Working on step '+(running+1)+' of '+total, need:'Nothing needs you'};
+  if (task.done===total && total) return {title:'Waiting for review', need:'Nothing needs you'};
+  return {title:task.done ? task.done+' of '+total+' steps done' : 'Not started', need:'Nothing needs you'};
+}
+// Card buttons ask the host to post in the chat; anywhere that cannot, the prompt is shown to copy.
+let ask = null;
+function action(hero, label, prompt, cls) {
+  const button = element(hero,'button',label,cls);
+  button.type = 'button';
+  button.onclick = () => {
+    const show = () => {
+      const note = hero.querySelector('.prompt') || element(hero,'p',null,'prompt');
+      note.textContent = 'Copy into the chat: '+prompt;
+      navigator.clipboard?.writeText(prompt).then(()=>{note.textContent='Copied. Paste into the chat: '+prompt},()=>{});
+    };
+    if (ask) ask(prompt,show); else show();
+  };
+}
+function checks(task) {
+  if (!task.checks.length) return;
+  const outcome = check => task.tests[check.id]?.outcome || 'pending';
+  const passed = task.checks.filter(c=>outcome(c)==='passed').length;
+  const ran = task.checks.filter(c=>task.tests[c.id]).length;
+  const section = element(main,'section',null,'checks');
+  const head = element(section,'button',null,'head');
+  head.type = 'button';
+  icon(head,'shield',16);
+  element(head,'span','Plan checks: '+(ran ? passed+' of '+task.checks.length+' passed' : '0 of '+task.checks.length+' run'));
+  const dots = element(head,'span',null,'dots');
+  dots.setAttribute('aria-hidden','true');
+  for (const check of task.checks) element(dots,'i',null,outcome(check));
+  let target = section;
+  if (card) {
+    icon(element(head,'span',null,'chevron'),'chevron',16);
+    target = element(element(section,'div',null,'fold'),'div');
+    const set = value => {
+      section.classList.toggle('open',value);
+      head.setAttribute('aria-expanded',String(value));
+    };
+    head.dataset.key = 'checks';
+    set(opened.has('checks'));
+    head.onclick = () => {
+      const value = !opened.has('checks');
+      opened[value?'add':'delete']('checks');
+      set(value);
+    };
+  }
+  const list = element(target,'div',null,'list');
+  for (const check of task.checks) {
+    const value = outcome(check);
+    const item = element(list,'div',null,'item '+value);
+    const button = element(item,'button',null,'head');
+    button.type = 'button';
+    const mark = element(button,'span',null,'tone');
+    icon(mark, value==='passed' ? 'passed' : ['failed','blocked'].includes(value) ? 'failed' : 'none', 18,
+      value==='pending' ? 'Not run' : value);
+    const text = element(button,'span',null,'text');
+    element(text,'b',check.scenario || check.id);
+    element(text,'small',check.id);
+    icon(element(button,'span',null,'chevron'),'chevron',16);
+    toggle(item,button,'check/'+check.id,parent=>checkDetails(parent,task,check));
+  }
+}
 function draw(task) {
   layout.hidden = false;
   status('● Live');
-  const key = JSON.stringify(task);
+  const key = JSON.stringify(task)+wide();
   if (previous === key) return;
-  const opened = new Set(Array.from(main.querySelectorAll('details[open]'), d=>d.dataset.key));
   const same = task && lastTask && task.id===lastTask.id && task.revision===lastTask.revision;
   const before = same ? lastTask : null;
   const focus = document.activeElement?.closest('[data-key]')?.dataset.key;
-  if (!same) activeOnly=false;
-  lastTask=task;
+  if (!same) { opened = new Set(); picked = null; }
+  lastTask = task;
   previous = key;
   main.replaceChildren();
+  $('#detail').replaceChildren();
+  layout.classList.toggle('wide',wide() && !!task);
   if (!task) {
     element(main,'h1','Waiting for a plan');
-    element(main,'p','New plans will appear here automatically.');
+    element(main,'p','New plans will appear here automatically.','sub');
     return;
   }
-  function group(title, id) {
-    if (!card) {
-      element(main,'h2',title);
-      return main;
-    }
-    const section=element(main,'details',null,'group');
-    section.dataset.key=id;
-    section.open=opened.has(id) && !!same;
-    element(section,'summary',title);
-    return section;
+  if (!picked) {
+    const current = task.steps.find(s=>['running','blocked'].includes(statusOf(task,s))) || task.steps[0];
+    picked = current ? 'step/'+current.id : null;
   }
-  const review = task.review;
-  const meta = element(main,'div',null,'row');
-  state(meta, task.state);
-  element(meta,'span',task.client+' · '+task.tier+' · Revision '+task.revision,'sub');
-  elapsed(meta, task.started, task.state==='complete' ? review.created : null);
-  element(main,'h1',task.goal, same?'':'arrive');
-  const summary = element(main,'div',null,'row');
-  element(summary,'b',task.done+' of '+task.steps.length+' steps done');
-  if (!card) element(summary,'small','Started '+stamp(task.started),'end');
-  const bar = element(main,'div',null,'track');
-  const fill=element(bar,'div');
-  const percent=n=>100*n/(task.steps.length||1)+'%';
-  fill.style.width=percent(task.done);
-  if (before?.done!==task.done && !matchMedia('(prefers-reduced-motion: reduce)').matches)
-    fill.animate([{width:percent(before?.done||0)},{width:fill.style.width}],{duration:450,easing:'ease-out'});
-  if (review) {
-    const box = element(group('Review · '+review.result.verdict,'review'),'section',null,'box');
-    const row = element(box,'div',null,'row');
-    state(row, review.result.verdict);
-    element(row,'code',review.snapshot);
-    element(row,'small',stamp(review.created),'end');
-    element(box,'p',review.evidence);
-    if (review.result.finding) element(box,'b',review.result.finding);
-    for (const [id,reason] of Object.entries(review.result.pending_checks||{}))
-      element(box,'p',id+' · '+reason);
+  const info = headline(task);
+  const hero = element(main,'div',null,'hero'+(info.alert?' alert':''));
+  const words = element(hero,'div');
+  element(words,'h1',info.title);
+  const meta = element(words,'div',null,'meta');
+  const need = element(meta,'span',null,'need');
+  icon(need,info.alert?'blocked':'passed');
+  element(need,'span',info.need);
+  if (!card) element(meta,'small',[task.client,task.tier,'revision '+task.revision].join(' · '));
+  if (!info.finished) {
+    const time = element(meta,'small',duration(task.started,null));
+    if (task.started!=null) time.dataset.start = task.started;
   }
-  const toolbar=element(main,'div',null,'row toolbar');
-  const active=task.steps.filter(s=>['running','blocked'].includes(task.reports[s.id]?.status)).length;
-  const all=element(toolbar,'button','All '+task.steps.length);
-  const filter=element(toolbar,'button','Active '+active);
-  all.dataset.key='all';
-  filter.dataset.key='filter';
-  const empty=element(main,'small','No active steps');
-  function select(value) {
-    activeOnly=value;
-    main.dataset.active=String(value);
-    all.setAttribute('aria-pressed',String(!value));
-    filter.setAttribute('aria-pressed',String(value));
-    empty.hidden=!value || active>0;
+  if (info.alert) {
+    if (info.reason) element(words,'p',info.reason,'line');
+    const subject = info.step ? 'step '+info.step+' of deleg8r plan '+task.id : 'deleg8r plan '+task.id;
+    action(hero, info.step?'Retry step':'Fix finding', info.step ? 'Retry the blocked '+subject+'.' : 'Fix the review finding for '+subject+'.', 'primary');
+    action(hero, 'Revise plan', 'Revise '+subject+' to get past what is blocking it.');
+  } else ring(hero,task.done,task.steps.length,info.finished);
+  element(main,'p',task.goal,'goal').title = task.goal;
+  timeline(task,before);
+  checks(task);
+  if (task.review) {
+    const review = task.review, box = element(main,'div',null,'list'), item = element(box,'div',null,'item');
+    const button = element(item,'button',null,'head');
+    button.type = 'button';
+    const text = element(button,'span',null,'text');
+    element(text,'b','Review · '+review.result.verdict.replaceAll('_',' '));
+    element(text,'small',stamp(review.created));
+    icon(element(button,'span',null,'chevron'),'chevron',16);
+    toggle(item,button,'check/review',parent=>{
+      const body = element(parent,'div',null,'body');
+      element(block(body,'Evidence'),'p',review.evidence);
+      if (review.result.finding) element(block(body,'Finding'),'p',review.result.finding);
+      for (const [id,reason] of Object.entries(review.result.pending_checks||{})) element(body,'p',id+' · '+reason);
+      element(block(body,'Checked against'),'p',review.snapshot);
+    });
   }
-  all.onclick=()=>select(false);
-  filter.onclick=()=>select(true);
-  select(activeOnly);
-  for (const step of task.steps) {
-    const report = task.reports[step.id] || {}, clock = task.times[step.id] || {};
-    const box = element(main,card?'details':'section',null,'box step');
-    const old=before?.reports[step.id];
-    box.dataset.state=report.status||'pending';
-    if (!before) box.classList.add('arrive');
-    else if (old?.status!==report.status || old?.agent_name!==report.agent_name)
-      box.classList.add('changed');
-    if (card) {
-      box.dataset.key='step/'+step.id;
-      box.open=!!same && opened.has(box.dataset.key);
-    }
-    const row = element(card?element(box,'summary'):box,'div',null,'row');
-    const done = report.status==='done';
-    element(row,'b',(done?'✓ ':'')+step.id);
-    state(row, report.status || 'pending');
-    if (report.agent_name) element(row,'span',report.agent_name,'sub');
-    if (report.agent_model) element(row,'code',report.agent_model);
-    else if (report.agent_name) element(row,'small','Model unreported');
-    if (done && clock.end!=null) {
-      const at=element(row,'small',new Date(clock.end*1000).toLocaleTimeString(),'end');
-      at.title=stamp(clock.end);
-    }
-    if (clock.start!=null && (clock.end!=null || report.status==='running')) elapsed(row,clock.start,clock.end);
-    element(box,'p',step.brief);
-    if (report.status) {
-      const agent = report.agent_name || 'Unrecorded agent';
-      element(box,'div',(done?'Signed off by ':'Agent · ')+agent+' · '+stamp(clock.end ?? clock.start),'sub');
-    }
-    if (report.evidence) element(box,'p',report.evidence);
-    if (report.changed_paths?.length) {
-      const files = element(box,'div',null,'row');
-      element(files,'small','Reported changes');
-      for (const path of report.changed_paths) element(files,'code',path);
-    }
-    const detail = element(box,'details');
-    detail.dataset.key = task.id+'/'+task.revision+'/'+step.id;
-    detail.open = opened.has(detail.dataset.key);
-    element(detail,'summary','Assignment & acceptance criteria');
-    element(detail,'p',[step.role,step.mode,...(step.paths||[])].filter(Boolean).join(' · '),'sub');
-    if (step.needs?.length) element(detail,'p','Depends on '+step.needs.join(', '));
-    element(detail,'p',step.done_when);
-  }
-  const checks=task.checks.length && group('Verification · '+task.checks.length,'checks');
-  for (const check of task.checks) {
-    const result = task.tests[check.id];
-    const box = element(checks,'section',null,'box');
-    const row = element(box,'div',null,'row');
-    element(row,'b',check.id);
-    state(row,result?.outcome || 'pending');
-    element(row,'small',check.required==='yes'?'Required':'Optional','end');
-    element(box,'p',check.scenario);
-    element(box,'small',check.expected);
-    if (result) {
-      element(box,'p',result.evidence);
-      element(box,'code',result.snapshot);
-    }
-  }
-  element(card?group('Task details','task'):main,'small','Task '+task.id);
-  if (focus) {
-    const target=Array.from(main.querySelectorAll('[data-key]')).find(n=>n.dataset.key===focus);
-    (target?.querySelector('summary')||target)?.focus({preventScroll:true});
-  }
+  element(main,'small','Task '+task.id+' · started '+stamp(task.started));
+  if (focus) Array.from(main.querySelectorAll('button[data-key]')).find(n=>n.dataset.key===focus)?.focus({preventScroll:true});
 }
 function list() {
   const query = $('aside input').value.trim().toLowerCase();
@@ -335,6 +581,7 @@ async function refresh() {
 }
 function connectCard() {
   let seq=0, args, pending, hostOrigin='*';
+  const asked = new Map();
   let observer;
   function theme(context) {
     if (!context) return;
@@ -352,7 +599,7 @@ function connectCard() {
     parent.postMessage(message,hostOrigin);
   }
   function poll() {
-    if (!args?.task_id || pending || document.hidden) return;
+    if (!args?.task_id || !args.thread || pending || document.hidden) return;
     pending = ++seq;
     send('tools/call',{name:'plan_progress',arguments:args},pending);
     timer = setTimeout(()=>{pending=null; status('Refresh delayed',true); poll()},10000);
@@ -363,6 +610,11 @@ function connectCard() {
     if (msg.id===1 && msg.result) {
       if (event.origin!=='null') hostOrigin=event.origin;
       send('ui/notifications/initialized',{});
+      if (msg.result.hostCapabilities?.message) ask = (text,fail) => {
+        const id = ++seq;
+        asked.set(id,fail);
+        send('ui/message',{role:'user',content:[{type:'text',text}]},id);
+      };
       theme(msg.result.hostContext);
       if (typeof ResizeObserver!=='undefined' && !observer) {
         observer=new ResizeObserver(()=>send('ui/notifications/size-changed',{
@@ -379,13 +631,18 @@ function connectCard() {
       pending=null;
       parent.postMessage({jsonrpc:'2.0',id:msg.id,result:{}},hostOrigin);
     } else if (msg.method==='ui/notifications/tool-input') {
-      args = {thread:msg.params.arguments.thread};
+      // Hosts may deliver the input and the result in either order.
+      args = {...args, thread:msg.params.arguments.thread};
+      poll();
     } else if (msg.method==='ui/notifications/tool-result') {
       const task = msg.params._meta?.plan;
-      if (!task || !args) return status('Plan unavailable',true);
-      args.task_id=task.id;
+      if (!task) return status('Plan unavailable',true);
+      args = {...args, task_id:task.id};
       draw(task);
       poll();
+    } else if (asked.has(msg.id)) {
+      if (msg.error || msg.result?.isError) asked.get(msg.id)();
+      asked.delete(msg.id);
     } else if (pending && msg.id===pending) {
       pending=null;
       clearTimeout(timer);
@@ -408,6 +665,7 @@ else {
   };
   $('aside input').oninput = list;
   addEventListener('hashchange',refresh);
+  matchMedia('(min-width:1100px)').addEventListener('change',refresh);
   refresh();
 }
 </script>
