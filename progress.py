@@ -1,15 +1,42 @@
 """Read-only plan snapshots shared by MCP Apps and the local browser."""
 import hmac
 import json
+import re
 import sqlite3
 import webbrowser
+from collections import OrderedDict
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Lock
 from urllib.parse import parse_qs, quote, urlsplit
 
 URI = "ui://deleg8r/plan.html"
 RESOURCE = {"uri": URI, "name": "Deleg8r plan", "mimeType": "text/html;profile=mcp-app"}
+CURSOR = r"v1:[0-9a-f]{32}:[0-9]{1,19}:[0-9]{1,19}:[0-9]{1,19}"
+MAPS = ("reports", "tests", "times", "events")
+
+# The card can validate the wire format before merging. Entries are keyed by
+# the step/check IDs from the full revision. Only a review may be cleared.
+_VERSION = {"type": "string", "pattern": "^" + CURSOR + "$"}
+_CHANGES = {
+    "cursor": _VERSION, "state": {"enum": ["pending", "running", "blocked", "awaiting review",
+                                         "complete", "needs_work"]},
+    "done": {"type": "integer", "minimum": 0},
+    "review": {"type": ["object", "null"]},
+    **{name: {"type": "object"} for name in MAPS},
+}
+_FULL = {**_CHANGES, "kind": {"const": "full"}, "id": {"type": "string"}, "revision": {"type": "integer"},
+         "client": {"type": "string"}, "tier": {"type": "string"}, "goal": {"type": "string"},
+         "planner": {"type": ["object", "null"]}, "started": {"type": ["number", "null"]},
+         "steps": {"type": "array"}, "checks": {"type": "array"}}
+OUTPUT_SCHEMA = {"type": "object", "oneOf": [
+    {"properties": _FULL, "required": list(_FULL), "additionalProperties": False},
+    {"properties": {**_CHANGES, "kind": {"const": "delta"}, "base": _VERSION},
+     "required": ["kind", "cursor", "base", "state", "done"], "additionalProperties": False},
+    {"properties": {"kind": {"const": "unchanged"}, "cursor": _VERSION},
+     "required": ["kind", "cursor"], "additionalProperties": False},
+]}
 
 
 def page(embedded=False):
@@ -17,16 +44,61 @@ def page(embedded=False):
     return html.replace('data-mode="web"', 'data-mode="card"') if embedded else html
 
 
-def snapshot(db, task_id, owner=None):
+class Updates:
+    """Small, per-server window for clients at different points in the same plan."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.recent = OrderedDict()
+
+    def read(self, db, task_id, owner=None, since=None):
+        current = snapshot(db, task_id, owner, since)
+        if current["kind"] == "unchanged":
+            return current
+        with self.lock:
+            previous = self.recent.get(since)
+            self.recent[current["cursor"]] = current
+            if len(self.recent) > 32:
+                self.recent.popitem(last=False)
+        if not previous or previous["id"] != task_id or previous["revision"] != current["revision"]:
+            return current
+        # Static assignments only change on a new revision. Within a revision
+        # map entries are replaced by ID, never partially merged or deleted.
+        change = dict(kind="delta", base=since, cursor=current["cursor"],
+                      state=current["state"], done=current["done"])
+        for field in MAPS:
+            if previous[field].keys() - current[field].keys():
+                return current
+            if previous[field] != current[field]:
+                change[field] = {k: v for k, v in current[field].items() if v != previous[field].get(k)}
+        if previous["review"] != current["review"]:
+            change["review"] = current["review"]
+        return change
+
+
+def snapshot(db, task_id, owner=None, since=None):
     """Read one revision consistently. Never expose chat keys or memory to the browser."""
     with db:
         db.execute("BEGIN")
+        # A review can change without incrementing generation. Authorize every
+        # poll, including hits, before touching cached data or returning a cursor.
+        version = db.execute(
+            """SELECT thread,client,revision,generation,
+                      (SELECT max(id) FROM task_reviews WHERE task_id=t.id AND revision=t.revision) AS review_id
+               FROM tasks t WHERE id=?""", (task_id,)
+        ).fetchone()
+        if not version or (owner and owner != (version["thread"], version["client"])):
+            raise ValueError("Unknown task in this thread")
+        cursor = f"v1:{task_id}:{version['revision']}:{version['generation']}:{version['review_id'] or 0}"
+        if since is not None:
+            if not re.fullmatch(CURSOR, since):
+                raise ValueError("Invalid progress cursor")
+            if since == cursor:
+                return dict(kind="unchanged", cursor=cursor)
         row = db.execute(
             """SELECT t.*, v.results FROM tasks t LEFT JOIN verification v ON v.task_id=t.id
                WHERE t.id=?""", (task_id,)
         ).fetchone()
-        if not row or (owner and owner != (row["thread"], row["client"])):
-            raise ValueError("Unknown task in this thread")
         key = (task_id, row["revision"])
         plan = json.loads(row["plan"])
         reports = json.loads(row["reports"])
@@ -49,9 +121,8 @@ def snapshot(db, task_id, owner=None):
                     clock["end"] = event["created"]
         latest = db.execute(
             """SELECT created,snapshot,evidence,result,generation FROM task_reviews
-               LEFT JOIN review_versions ON review_id=id WHERE task_id=? AND revision=?
-               ORDER BY id DESC LIMIT 1""", key
-        ).fetchone()
+               LEFT JOIN review_versions ON review_id=id WHERE id=?""", (version["review_id"],)
+        ).fetchone() if version["review_id"] else None
         review = None
         if latest and latest["generation"] in (None, row["generation"]):
             review = dict(latest)
@@ -60,7 +131,8 @@ def snapshot(db, task_id, owner=None):
         state = next((s for s in ("blocked", "running", "pending") if s in states), "awaiting review")
         if review:
             state = review["result"]["verdict"]
-        return dict(id=task_id, client=row["client"], tier=row["tier"], revision=row["revision"],
+        return dict(kind="full", cursor=cursor, id=task_id, client=row["client"], tier=row["tier"],
+                    revision=row["revision"], planner=plan.get("planner"),
                     goal=plan.get("goal", task_id), steps=plan["steps"], checks=plan.get("test_matrix", []),
                     reports=reports, tests=tests, times=times, events=events, started=started, review=review,
                     state=state, done=states.count("done"))
@@ -75,12 +147,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never log user input.
 
-    def reply(self, code, body="", mime="text/plain"):
+    def reply(self, code, body="", mime="text/plain", etag=None):
         data = body.encode()
         self.send_response(code)
         self.send_header("Content-Type", mime + "; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
+        if code != 304:
+            self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
@@ -101,15 +176,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401)
         try:
             url = urlsplit(self.path)
+            etag = None
             with closing(sqlite3.connect(self.server.database, uri=True)) as db:
                 db.row_factory = sqlite3.Row
                 if url.path == "/plans":
+                    db.execute("BEGIN")
+                    # Only plan creation and revision can change catalog entries.
+                    last = db.execute("SELECT max(id) FROM activity WHERE kind IN ('plan','revise')").fetchone()[0]
+                    etag = f'"plans-{last or 0}"'
+                    if self.headers.get("If-None-Match") == etag:
+                        return self.reply(304, etag=etag)
                     data = catalog(db)
                 elif url.path == "/task":
-                    data = snapshot(db, parse_qs(url.query).get("id", [""])[0])
+                    query = parse_qs(url.query)
+                    data = self.server.updates.read(db, query.get("id", [""])[0],
+                                                    since=query.get("since", [None])[0])
                 else:
                     return self.reply(404)
-            self.reply(200, json.dumps(data), "application/json")
+            self.reply(200, json.dumps(data, separators=(",", ":")), "application/json", etag)
         except ValueError:
             self.reply(404)
         except sqlite3.Error:
@@ -120,6 +204,7 @@ def server(path, port=0, token=None):
     http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     http.database = path.resolve().as_uri() + "?mode=ro"
     http.token = token
+    http.updates = Updates()
     return http
 
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -53,8 +54,8 @@ def validate(value, schema, label="input"):
             raise PlanSizeError("The plan has too many steps")
         if not schema["minItems"] <= len(value) <= schema["maxItems"]:
             raise ValueError(f"{label} has an invalid number of entries")
-        for item in value:
-            validate(item, schema["items"], f"{label} entry")
+        for index, item in enumerate(value):
+            validate(item, schema["items"], f"{label}[{index}]")
     elif kind == "integer":
         if not schema["minimum"] <= value <= schema["maximum"]:
             raise ValueError(f"{label} is outside its allowed range")
@@ -62,7 +63,7 @@ def validate(value, schema, label="input"):
         if value not in schema["enum"]:
             raise ValueError(f"{label} has an unsupported value")
     elif not schema["minLength"] <= len(value.strip()) <= len(value) <= schema["maxLength"]:
-        raise ValueError(f"{label} has an invalid length")
+        raise ValueError(f"{label} has an invalid length (expected {schema['minLength']}–{schema['maxLength']} characters)")
 
 
 def provider_schema(schema):
@@ -133,23 +134,32 @@ def measured_tokens(client, usage):
     return values
 
 
-def codex_turn_usage(lines):
+def codex_turn_usage(lines, models=None):
     for line in lines:
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if isinstance(event, dict) and event.get("type") == "turn.completed":
-            yield measured_tokens("codex", event.get("usage"))
+        if isinstance(event, dict) and event.get("type") in ("turn.started", "turn.completed"):
+            if models is not None and isinstance(event.get("model"), str):
+                models.add(event["model"])
+            if event["type"] == "turn.completed":
+                yield measured_tokens("codex", event.get("usage"))
 
 
-def worker_tokens(client, stream):
+def worker_measurement(client, stream):
     """Normalize one worker invocation without retaining messages or tool arguments."""
+    models = set()
     if client == "claude":
         result = json.load(stream)
         records = [measured_tokens(client, result.get("usage"))] if isinstance(result, dict) else []
+        if isinstance(result, dict):
+            if isinstance(result.get("model"), str):
+                models.add(result["model"])
+            if isinstance(result.get("modelUsage"), dict):
+                models.update(result["modelUsage"])
     else:
-        records = codex_turn_usage(stream)
+        records = codex_turn_usage(stream, models)
     totals = {}
     cached_known = True
     for record in records:
@@ -164,7 +174,13 @@ def worker_tokens(client, stream):
         raise ValueError("No worker usage found")
     if not cached_known:
         del totals["cached_input_tokens"]
-    return totals
+    # A multi-model stream cannot identify one worker model unambiguously.
+    model = next(iter(models)) if len(models) == 1 else ""
+    return totals, model if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}", model) else None
+
+
+def worker_tokens(client, stream):
+    return worker_measurement(client, stream)[0]
 
 
 def ask(config, client, tier, instruction, data, schema, on_usage=None):
