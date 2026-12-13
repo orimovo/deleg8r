@@ -916,7 +916,7 @@ def dispatch(store, config, client, method, params):
         ]
         for tool in tools:
             if tool["name"] in {"plan", "revise", "status"}:
-                tool["_meta"] = {"ui": {"resourceUri": progress.URI}}
+                tool["_meta"] = {"ui": {"resourceUri": progress.URI, "preferredModelDisplayMode": "inline"}}
         if getattr(store, "inline_cards", False):
             tools.append({"name": "plan_progress", "description": "Refresh a plan card",
                           "inputSchema": object_schema(TASK), "annotations": {"readOnlyHint": True},

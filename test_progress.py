@@ -57,6 +57,8 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(data["state"], "awaiting review")
         self.assertEqual(data["started"], 10)
         self.assertEqual(data["times"]["sync"], {"start": 12, "end": 30})
+        self.assertEqual(data["events"]["sync"], [dict(status="running", agent="River", at=12),
+                                                  dict(status="done", agent="River", at=30)])
         self.assertEqual(data["reports"]["sync"]["agent_name"], "River")
         self.assertEqual(data["reports"]["sync"]["agent_model"], "worker-v2")
         self.assertEqual(data["reports"]["sync"]["changed_paths"], ["a.py"])
@@ -91,6 +93,7 @@ class PlanTests(unittest.TestCase):
         tools = {t["name"]: t for t in self.rpc("tools/list")["tools"]}
         for name in ("plan", "revise", "status"):
             self.assertEqual(tools[name]["_meta"]["ui"]["resourceUri"], progress.URI)
+            self.assertEqual(tools[name]["_meta"]["ui"]["preferredModelDisplayMode"], "inline")
         self.assertEqual(tools["plan_progress"]["_meta"]["ui"]["visibility"], ["app"])
         page = self.rpc("resources/read", uri=progress.URI)["contents"][0]
         self.assertIn('data-mode="card"', page["text"])
@@ -126,6 +129,16 @@ class PlanTests(unittest.TestCase):
             assert.deepEqual(sent[1], [
                 {jsonrpc:'2.0', method:'ui/notifications/initialized', params:{}}, origin
             ]);
+            // Result first, then input: the card must still draw and start polling.
+            const drawn = [];
+            draw = task => drawn.push(task.id);
+            const host = data => receive({source:parent, origin, data:{jsonrpc:'2.0', ...data}});
+            host({method:'ui/notifications/tool-result', params:{_meta:{plan:{id:'t1'}}}});
+            assert.deepEqual(drawn, ['t1']);
+            assert.equal(sent.length, 2);
+            host({method:'ui/notifications/tool-input', params:{arguments:{thread:'x'}}});
+            assert.deepEqual(sent[2][0].params.arguments, {task_id:'t1', thread:'x'});
+            host({method:'ui/resource-teardown', id:9});
         """
         subprocess.run(["node", "-"], input=harness + script + checks, text=True,
                        check=True, timeout=5)
