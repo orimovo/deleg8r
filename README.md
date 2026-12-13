@@ -27,6 +27,23 @@ Merging a pull request into `main` runs **Tag merged PR**. The workflow publishe
 
 The workflow runs on pushes to `main` and checks GitHub for a merged PR into `main` whose merge SHA matches the pushed commit. Direct pushes skip publishing. Closing an unmerged PR does not trigger the workflow. Reruns reuse an existing version and skip merges superseded by a newer published commit. To bootstrap or recover a missed run, run **Tag merged PR** manually on `main`. The repository must allow GitHub Actions to create version tags and update `latest`. No GitHub Release is required.
 
+## Follow a live plan
+
+Run `deleg8r web` to open the local dashboard. It shows the latest plan and lets you search older tasks by goal, ID or client. Select a task to get a link to that plan. Keep the process running while you use it. Ctrl+C stops it.
+
+```sh
+deleg8r web
+deleg8r web --task TASK_ID --port 8765
+deleg8r web --token "your-access-token"
+deleg8r web --no-open --db /path/to/state.sqlite3
+```
+
+The server listens on 127.0.0.1 only. By default anyone with local access can read all plans in the selected database. Use `--token` to require token entry before loading any plan data. The browser holds the token in memory until reload. Command-line arguments can appear in shell history and local process listings. Use a dedicated token.
+
+In hosts that advertise [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview), `plan`, `revise` and `status` provide a live card in the conversation. Reopen it by asking for the task's status. The card reads that task through MCP even when the browser server is off. The host controls rendering, visibility and pinning. Text-only hosts receive structured progress and the hook asks the coordinator to post a checklist.
+
+Both views show the current revision, dependencies, acceptance criteria, reported agent, evidence, verification results and review snapshot. Include `changed_paths` in a step report to list up to 50 files actually changed. Assignments are shown separately. Times come from recorded events. Step duration starts at the latest running event and stops at sign-off or blockage. Revision time runs until a complete review. A checked step alone does not complete the plan.
+
 ## View delegation activity
 
 ```sh

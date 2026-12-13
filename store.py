@@ -159,6 +159,11 @@ CREATE TABLE IF NOT EXISTS task_reviews (
     result TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS task_reviews_task ON task_reviews(task_id);
+CREATE INDEX IF NOT EXISTS activity_revision ON activity(task_id,revision);
+CREATE TABLE IF NOT EXISTS review_versions (
+    review_id INTEGER PRIMARY KEY,
+    generation INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS prompt_gates (
     thread TEXT PRIMARY KEY,
     turn TEXT NOT NULL,
@@ -573,13 +578,14 @@ class Store:
 
     def save_review(self, task, snapshot, evidence, result):
         with self.db:
-            changed = self.db.execute(
+            review = self.db.execute(
                 """INSERT INTO task_reviews (task_id,revision,created,snapshot,evidence,result)
                    SELECT id,revision,?,?,?,? FROM tasks WHERE id=? AND generation=?""",
                 (time.time(), snapshot, evidence, json.dumps(result), task["id"], task["generation"]),
-            ).rowcount
-            if not changed:
+            )
+            if not review.rowcount:
                 raise ValueError("Progress changed during review. Fetch status and retry.")
+            self.db.execute("INSERT INTO review_versions VALUES (?,?)", (review.lastrowid, task["generation"]))
         return result
 
     def export_task(self, task_id):
@@ -784,7 +790,7 @@ class Store:
                 task["generation"] += 1
             return task
 
-    def report(self, thread, client, task_id, revision, step_id, status, evidence, tests=(), agent_name=None, usage=None, parallel=4, *, usage_only=False):
+    def report(self, thread, client, task_id, revision, step_id, status, evidence, tests=(), agent_name=None, usage=None, parallel=4, *, usage_only=False, changed_paths=None):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             task = self.get_task(thread, client, task_id)
@@ -796,6 +802,10 @@ class Store:
             reports = task["reports"]
             update = {"status": status, "evidence": evidence}
             previous = reports.get(step_id, {})
+            if changed_paths is None:
+                changed_paths = previous.get("changed_paths")
+            if changed_paths is not None:
+                update["changed_paths"] = changed_paths
             if usage_only:
                 if status != "running" or previous.get("status") != "running":
                     raise ValueError("Usage measurement requires a running step")

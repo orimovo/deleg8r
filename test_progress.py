@@ -1,0 +1,107 @@
+"""Plan cards, review freshness and loopback access."""
+import json
+import tempfile
+import threading
+import unittest
+from contextlib import closing
+from http.client import HTTPConnection
+from pathlib import Path
+from unittest.mock import patch
+
+import progress
+from delegate import dispatch
+from store import Store
+
+
+class PlanTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "plans.sqlite3"
+        self.store = Store(self.path)
+        self.addCleanup(self.store.db.close)
+        self.config = json.loads(Path(__file__).with_name("models.json").read_text())
+        self.plan = dict(goal="Fix sync", steps=[dict(id="sync", needs=[], paths=["a.py"])],
+                         test_matrix=[dict(id="check", required="yes")])
+        with patch("store.time.time", return_value=10):
+            task = self.store.create_task("chat", "codex", "focused", self.plan)
+        self.key = task["id"]
+        self.args = dict(task_id=self.key, thread="chat")
+
+    def rpc(self, method, **params):
+        return dispatch(self.store, self.config, "codex", method, params)
+
+    def view(self):
+        return progress.snapshot(self.store.db, self.key)
+
+    def test_lifecycle(self):
+        with patch("store.time.time", return_value=12):
+            self.store.report("chat", "codex", self.key, 1, "sync", "running", "", agent_name="River")
+        self.assertEqual(self.view()["state"], "running")
+        with patch("store.time.time", return_value=30):
+            response = self.rpc("tools/call", name="report", arguments=dict(
+                self.args, revision=1, step_id="sync", status="done", evidence="Fixed", changed_paths=["a.py"]))
+            self.assertNotIn("isError", response)
+            self.assertEqual(json.loads(response["content"][0]["text"])["signoff"],
+                             {"agent": "River", "seconds": 18})
+        data = self.view()
+        self.assertEqual(data["state"], "awaiting review")
+        self.assertEqual(data["started"], 10)
+        self.assertEqual(data["times"]["sync"], {"start": 12, "end": 30})
+        self.assertEqual(data["reports"]["sync"]["agent_name"], "River")
+        self.assertEqual(data["reports"]["sync"]["changed_paths"], ["a.py"])
+        check = dict(check_ids=["check"], outcome="passed", evidence="tested", snapshot="v1")
+        self.rpc("tools/call", name="review", arguments=dict(
+            self.args, revision=1, snapshot="v1", integration_evidence="Verified", tests=[check]))
+        self.assertEqual(self.view()["state"], "complete")
+        task = self.store.record_integration("chat", "codex", self.key, 1, [dict(check, outcome="failed")])
+        self.assertIsNone(self.view()["review"])
+        self.store.revise(task, "focused", self.plan)
+        self.assertEqual(self.view()["times"], {})
+        self.assertEqual(self.view()["state"], "pending")
+
+    def test_card_and_text(self):
+        self.rpc("initialize")
+        response = self.rpc("tools/call", name="status", arguments=self.args)
+        self.assertEqual(json.loads(response["content"][0]["text"])["progress"]["state"], "pending")
+        self.rpc("initialize", capabilities={"extensions": {"io.modelcontextprotocol/ui": {}}})
+        tools = {t["name"]: t for t in self.rpc("tools/list")["tools"]}
+        for name in ("plan", "revise", "status"):
+            self.assertEqual(tools[name]["_meta"]["ui"]["resourceUri"], progress.URI)
+        self.assertEqual(tools["plan_progress"]["_meta"]["ui"]["visibility"], ["app"])
+        page = self.rpc("resources/read", uri=progress.URI)["contents"][0]
+        self.assertIn('data-mode="card"', page["text"])
+        response = self.rpc("tools/call", name="status", arguments=self.args)
+        self.assertEqual(response["_meta"]["plan"], self.view())
+        refresh = self.rpc("tools/call", name="plan_progress", arguments=self.args)
+        self.assertEqual(refresh["structuredContent"], self.view())
+        other = self.rpc("tools/call", name="plan_progress", arguments=dict(self.args, thread="other"))
+        self.assertTrue(other["isError"])
+
+    def test_loopback(self):
+        for token in (None, "test-token"):
+            with progress.server(self.path, token=token) as server:
+                thread = threading.Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    def get(path, **headers):
+                        with closing(HTTPConnection(*server.server_address, timeout=3)) as conn:
+                            conn.request("GET", path, headers=headers)
+                            response = conn.getresponse()
+                            return response.status, response.read()
+
+                    for path in ("/plans", "/task?id=" + self.key):
+                        if token:
+                            self.assertEqual(get(path)[0], 401)
+                            self.assertEqual(get(path, Authorization="Bearer wrong")[0], 401)
+                        headers = {"Authorization": "Bearer " + token} if token else {}
+                        code, body = get(path, **headers)
+                        self.assertEqual(code, 200)
+                        self.assertIn(self.key.encode(), body)
+                        self.assertNotIn(b'"thread"', body)
+                        self.assertEqual(get(path, Host="example.com", **headers)[0], 403)
+                        self.assertEqual(get(path, Origin="https://example.com", **headers)[0], 403)
+                    self.assertNotIn(self.key.encode(), get("/")[1])
+                finally:
+                    server.shutdown()
+                    thread.join()
