@@ -35,7 +35,7 @@ except ImportError:
 APP = "deleg8r"
 TEXTUAL_VERSION = "8.2.8"
 SERVER = "task_delegation"
-FILES = ("delegate.py", "models.py", "models.json", "store.py", "installer.py", "install.sh", "README.md")
+FILES = ("delegate.py", "models.py", "models.json", "store.py", "installer.py", "install.sh", "README.md", "progress.py", "plans.html")
 
 
 def default_root():
@@ -161,6 +161,26 @@ def install_dashboard_packages(root):
                         "from textual.app import App; from textual.widgets import DataTable, TabbedContent",
                         str(vendor)], check=True)
         os.replace(vendor, packages)
+
+
+def recover_web_files(source):
+    # Earlier install.sh versions unpack only the original seven files. The same
+    # pinned archive remains in the private staging directory until we exit.
+    import tarfile
+
+    missing = {name for name in ("progress.py", "plans.html") if not (source / name).exists()}
+    archive = source / "source.tar.gz"
+    if not missing or not archive.is_file():
+        return
+    with tarfile.open(archive, "r:gz") as package:
+        for member in package:
+            path = Path(member.name)
+            if path.is_absolute() or len(path.parts) != 2 or path.name not in missing:
+                continue
+            if not member.isfile() or (source / path.name).exists():
+                raise ValueError("Invalid dashboard archive entry")
+            with package.extractfile(member) as src, (source / path.name).open("xb") as dst:
+                shutil.copyfileobj(src, dst)
 
 
 def install_release(source, revision, root, bin_dir):
@@ -1395,6 +1415,12 @@ def main():
         command.add_argument("--client", choices=tuple(SESSION_VARS))
         command.add_argument("--db", type=Path, help="Use a project-specific delegation database")
     usage.add_argument("--task", help="Limit measurement to one task in this chat")
+    web = commands.add_parser("web", help="Open live plans in your browser")
+    web.add_argument("--db", type=Path)
+    web.add_argument("--task", help="Initially select this task ID")
+    web.add_argument("--port", type=int, default=0, help="Loopback port (default: automatic)")
+    web.add_argument("--no-open", action="store_true", help="Print the address without launching a browser")
+    web.add_argument("--token", help="Require this access token in the browser")
     statistics = commands.add_parser("stats", help="Show terminal charts of delegation activity")
     watch = commands.add_parser("monitor", help="Watch delegation events and agent handoffs")
     for view in (statistics, watch):
@@ -1433,6 +1459,8 @@ def main():
         if revision is None:
             # An installed older version updates by cloning the repository.
             revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.source, text=True).strip()
+        if args.update:
+            recover_web_files(args.source)
         revision = install_release(args.source, revision, root, bin_dir)
         launcher = bin_dir / APP
         print(f"{'Updated' if args.update else 'Installed'} deleg8r {revision[:12]} at {launcher}", flush=True)
@@ -1511,6 +1539,18 @@ def main():
                   else json.dumps(data, indent=2))
     elif args.action == "version":
         print((release / "revision").read_text(encoding="utf-8").strip())
+    elif args.action == "web":
+        from progress import launch
+        if args.token is not None and (not args.token.strip() or not args.token.isascii()
+                                       or not args.token.isprintable() or args.token != args.token.strip()):
+            parser.error("Use a nonempty printable ASCII token without surrounding spaces")
+        if not 0 <= args.port <= 65535:
+            parser.error("Port must be between 0 and 65535")
+        database = args.db.expanduser() if args.db else root / "state.sqlite3"
+        with contextlib.closing(Store(database).db) as db:
+            if args.task and not db.execute("SELECT 1 FROM tasks WHERE id=?", (args.task,)).fetchone():
+                parser.error("Unknown task ID")
+        launch(database, args)
     elif args.action in ("stats", "monitor"):
         database = args.db.expanduser() if args.db else root / "state.sqlite3"
         if args.action == "stats":

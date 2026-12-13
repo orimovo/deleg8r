@@ -74,6 +74,14 @@ class InstallTest(unittest.TestCase):
     def install(self, *flags):
         return self.run_command("sh", "-s", "--", *flags, input=(SOURCE / "install.sh").read_text())
 
+    def test_update_from_pre_web_bootstrap(self):
+        old = (SOURCE / "install.sh").read_text().replace(', "progress.py", "plans.html"', '')
+        self.assertNotIn("progress.py", old)
+        self.run_command("sh", "-s", "--", "--update", "--no-setup", input=old)
+        for name in ("progress.py", "plans.html"):
+            self.assertEqual((self.state / "current" / name).read_bytes(), (SOURCE / name).read_bytes())
+        self.assertIn("--token", self.run_command(self.launcher, "web", "--help").stdout)
+
     def test_install_update_and_failed_upgrade(self):
         self.install("--no-setup")
         self.assertEqual(self.run_command(self.launcher, "version").stdout.strip(), self.original)

@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en" data-mode="web">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Plans · deleg8r</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f6fa;color:#21243a;font:14px/1.55 system-ui,sans-serif}
+[hidden]{display:none!important}
+button,input{font:inherit;color:inherit;border-radius:8px;padding:10px 12px;border:1px solid #dce0ea;background:white}
+button{cursor:pointer}
+button:hover{border-color:#6960da}
+:focus-visible{outline:3px solid #9189ff}
+header,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{padding:16px 24px;background:white;border-bottom:1px solid #e3e5ee}
+strong{font-size:20px;letter-spacing:-1px}
+.logo{font:bold 24px/32px system-ui;text-align:center;background:#5646ca;color:white;border-radius:10px;width:32px}
+#feed{margin-left:auto;font-size:13px;color:#397159}
+#feed.off{color:#a23629}
+#layout{display:grid;grid-template-columns:300px minmax(0,1fr);min-height:calc(100vh - 65px)}
+aside{background:#212438;color:white;padding:26px 18px}
+input{width:100%;min-width:0}
+aside input{background:#30344d;border-color:#464a65;margin:12px 0}
+aside input::placeholder{color:#c8cae0}
+nav{max-height:calc(100vh - 210px);overflow:auto}
+nav button{display:block;text-align:left;width:100%;background:none;border:1px solid transparent;margin-bottom:6px}
+nav span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+nav small{color:#b9bfdc}
+nav [aria-current=true]{background:#403d71;border-color:#7c73da}
+main,form{width:100%;max-width:980px;margin:0 auto;padding:clamp(18px,4vw,52px);overflow-wrap:anywhere}
+form{max-width:400px}
+form button{background:#5546cb;color:white;margin-top:14px}
+small,.sub{color:#656a80;font-size:13px}
+.label{font-size:11px;font-weight:700;letter-spacing:1.3px;text-transform:uppercase}
+h1{font-size:clamp(20px,2vw,29px);line-height:1.3;letter-spacing:-.6px;margin:12px 0 20px}
+h2{font-size:16px;margin:24px 0 10px}
+p{margin:7px 0;white-space:pre-wrap}
+.pill{background:#edeef5;color:#565d79;font-size:12px;font-weight:650;padding:3px 9px;border-radius:20px;text-transform:capitalize}
+.running{background:#edeaff;color:#5342c2}
+.done,.passed,.complete{background:#d9f6e9;color:#156846}
+.blocked,.failed,.needs_work{background:#ffe7de;color:#a83413}
+.track{height:7px;background:#dfe2ed;border-radius:8px;overflow:hidden;margin-top:10px}
+.track div{background:#6757d5;height:100%}
+.box{border:1px solid #dfe2ed;background:white;border-radius:12px;margin-bottom:10px;padding:16px 18px}
+.end{margin-left:auto;font-variant-numeric:tabular-nums}
+code{font-size:12px;background:#f0f1f6;border-radius:5px;padding:3px 6px}
+summary{cursor:pointer;color:#5246ad;font-weight:600;font-size:13px;margin-top:8px}
+[data-mode=card] aside{display:none}
+[data-mode=card] #layout{display:block;min-height:0}
+[data-mode=card] main,[data-mode=card] header{padding:12px}
+[data-mode=card] h1{font-size:18px}
+@media(max-width:740px){
+#layout{display:block}
+aside{padding:12px 16px}
+nav{max-height:145px}
+header{padding:12px}
+.box{padding:12px}
+}
+</style>
+<header><span class="logo">8</span><strong>deleg8r</strong><span class="sub">/ Plans</span><span role="status" id="feed">Connecting…</span></header>
+<form hidden><h2>Access token</h2><input aria-label="Access token" type="password" autocomplete="off" required><button>Open dashboard</button></form>
+<div id="layout" hidden>
+<aside><div class="label" id="count">Plans</div><input type="search" placeholder="Find a goal or task ID" aria-label="Search plans"><nav></nav></aside>
+<main></main>
+</div>
+<script>
+'use strict';
+const $ = selector => document.querySelector(selector);
+const card = document.documentElement.dataset.mode === 'card';
+const main = $('main'), layout = $('#layout'), feed = $('#feed');
+let token = '', plans = [], selected = location.hash.slice(1), previous = '', paused = false;
+function element(parent, tag, text, cls='') {
+  const node = document.createElement(tag);
+  node.className = cls;
+  if (text != null) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function state(parent, value) {
+  element(parent, 'span', value.replaceAll('_',' '), 'pill '+value);
+}
+function stamp(time) {
+  return time == null ? 'Time unknown' : new Date(time*1000).toLocaleString();
+}
+function duration(start, end) {
+  if (start == null) return 'Time unknown';
+  const s = Math.max(0, Math.floor((end ?? Date.now()/1000) - start));
+  return [s>=3600 ? Math.floor(s/3600)+'h' : '', s>=60 ? Math.floor(s/60)%60+'m' : '', s%60+'s'].filter(Boolean).join(' ');
+}
+function elapsed(parent, start, end) {
+  const node = element(parent,'span',duration(start,end),'end sub');
+  if (start != null && end == null) node.dataset.start = start;
+}
+setInterval(() => document.querySelectorAll('[data-start]').forEach(n => {
+  n.textContent = duration(Number(n.dataset.start), null);
+}),1000);
+function status(message, error=false) {
+  feed.textContent = message;
+  feed.classList.toggle('off',error);
+}
+function draw(task) {
+  layout.hidden = false;
+  status('● Live');
+  const key = JSON.stringify(task);
+  if (previous === key) return;
+  const opened = new Set(Array.from(main.querySelectorAll('details[open]'), d=>d.dataset.key));
+  previous = key;
+  main.replaceChildren();
+  if (!task) {
+    element(main,'h1','Waiting for a plan');
+    element(main,'p','New plans will appear here automatically.');
+    return;
+  }
+  const review = task.review;
+  const meta = element(main,'div',null,'row');
+  state(meta, task.state);
+  element(meta,'span',task.client+' · '+task.tier+' · Revision '+task.revision,'sub');
+  elapsed(meta, task.started, task.state==='complete' ? review.created : null);
+  element(main,'h1',task.goal);
+  const summary = element(main,'div',null,'row');
+  element(summary,'b',task.done+' of '+task.steps.length+' steps done');
+  element(summary,'small','Started '+stamp(task.started),'end');
+  const bar = element(main,'div',null,'track');
+  element(bar,'div').style.width = (100*task.done/(task.steps.length||1))+'%';
+  if (review) {
+    element(main,'h2','Review');
+    const box = element(main,'section',null,'box');
+    const row = element(box,'div',null,'row');
+    state(row, review.result.verdict);
+    element(row,'code',review.snapshot);
+    element(row,'small',stamp(review.created),'end');
+    element(box,'p',review.evidence);
+    if (review.result.finding) element(box,'b',review.result.finding);
+    for (const [id,reason] of Object.entries(review.result.pending_checks||{}))
+      element(box,'p',id+' · '+reason);
+  }
+  element(main,'h2','Plan');
+  for (const step of task.steps) {
+    const report = task.reports[step.id] || {}, clock = task.times[step.id] || {};
+    const box = element(main,'section',null,'box');
+    const row = element(box,'div',null,'row');
+    const done = report.status==='done';
+    element(row,'b',(done?'✓ ':'')+step.id);
+    state(row, report.status || 'pending');
+    if (report.status) elapsed(row,clock.end != null || report.status==='running' ? clock.start : null,clock.end);
+    element(box,'p',step.brief);
+    if (report.status) {
+      const agent = report.agent_name || 'Unrecorded agent';
+      element(box,'div',(done?'Signed off by ':'Agent · ')+agent+' · '+stamp(clock.end ?? clock.start),'sub');
+    }
+    if (report.evidence) element(box,'p',report.evidence);
+    if (report.changed_paths?.length) {
+      const files = element(box,'div',null,'row');
+      element(files,'small','Reported changes');
+      for (const path of report.changed_paths) element(files,'code',path);
+    }
+    const detail = element(box,'details');
+    detail.dataset.key = task.id+'/'+task.revision+'/'+step.id;
+    detail.open = opened.has(detail.dataset.key);
+    element(detail,'summary','Assignment & acceptance criteria');
+    element(detail,'p',[step.role,step.mode,...(step.paths||[])].filter(Boolean).join(' · '),'sub');
+    if (step.needs?.length) element(detail,'p','Depends on '+step.needs.join(', '));
+    element(detail,'p',step.done_when);
+  }
+  if (task.checks.length) element(main,'h2','Verification');
+  for (const check of task.checks) {
+    const result = task.tests[check.id];
+    const box = element(main,'section',null,'box');
+    const row = element(box,'div',null,'row');
+    element(row,'b',check.id);
+    state(row,result?.outcome || 'pending');
+    element(row,'small',check.required==='yes'?'Required':'Optional','end');
+    element(box,'p',check.scenario);
+    element(box,'small',check.expected);
+    if (result) {
+      element(box,'p',result.evidence);
+      element(box,'code',result.snapshot);
+    }
+  }
+  element(main,'small','Task '+task.id);
+}
+function list() {
+  const query = $('aside input').value.trim().toLowerCase();
+  const nav = $('nav');
+  nav.replaceChildren();
+  $('#count').textContent = 'All plans · '+plans.length;
+  for (const plan of plans) {
+    if (!(plan.goal+' '+plan.id+' '+plan.client).toLowerCase().includes(query)) continue;
+    const button = element(nav,'button');
+    button.setAttribute('aria-current',String(selected===plan.id));
+    element(button,'small',plan.client+' / '+plan.id.slice(0,8));
+    element(button,'span',plan.goal);
+    button.onclick = () => location.hash = plan.id;
+  }
+  if (!nav.children.length) element(nav,'p',plans.length?'No matching plans':'No plans yet');
+}
+async function get(path) {
+  const response = await fetch(path,{headers:token?{Authorization:'Bearer '+token}:{}});
+  if (response.status===401) {
+    paused = true;
+    $('form').hidden = false;
+    layout.hidden = true;
+    status(token?'Invalid token':'Token required',!!token);
+    $('form input').focus();
+  }
+  if (!response.ok) throw Error();
+  return response.json();
+}
+let epoch = 0, timer;
+async function refresh() {
+  const run = ++epoch;
+  clearTimeout(timer);
+  try {
+    const data = await get('/plans');
+    if (run!==epoch) return;
+    const id = location.hash.slice(1) || data[0]?.id;
+    if (id!==selected || JSON.stringify(data)!==JSON.stringify(plans) || !previous) {
+      selected = id;
+      plans = data;
+      list();
+    }
+    const task = id ? await get('/task?id='+encodeURIComponent(id)) : null;
+    if (run===epoch) {
+      $('form').hidden = true;
+      draw(task);
+    }
+  } catch {
+    if (!paused && run===epoch) status('Unavailable · retrying',true);
+  }
+  if (!paused && run===epoch) timer = setTimeout(refresh,2500);
+}
+function connectCard() {
+  let seq=0, args, pending, hostOrigin='*';
+  function send(method,params,id) {
+    parent.postMessage({jsonrpc:'2.0',method,params,id},hostOrigin);
+  }
+  function poll() {
+    if (!args?.task_id || pending || document.hidden) return;
+    pending = ++seq;
+    send('tools/call',{name:'plan_progress',arguments:args},pending);
+    timer = setTimeout(()=>{pending=null; status('Refresh delayed',true); poll()},10000);
+  }
+  addEventListener('message',event=>{
+    const msg=event.data;
+    if (event.source!==parent || msg?.jsonrpc!=='2.0' || (hostOrigin!=='*' && event.origin!==hostOrigin)) return;
+    if (msg.id===1 && msg.result) {
+      if (event.origin!=='null') hostOrigin=event.origin;
+      send('ui/notifications/initialized',{});
+    } else if (msg.method==='ui/resource-teardown') {
+      clearTimeout(timer);
+      args=null;
+      pending=null;
+      parent.postMessage({jsonrpc:'2.0',id:msg.id,result:{}},hostOrigin);
+    } else if (msg.method==='ui/notifications/tool-input') {
+      args = {thread:msg.params.arguments.thread};
+    } else if (msg.method==='ui/notifications/tool-result') {
+      const task = msg.params._meta?.plan;
+      if (!task || !args) return status('Plan unavailable',true);
+      args.task_id=task.id;
+      draw(task);
+      poll();
+    } else if (pending && msg.id===pending) {
+      pending=null;
+      clearTimeout(timer);
+      if (msg.result?.structuredContent) draw(msg.result.structuredContent);
+      else status('Refresh unavailable',true);
+      timer=setTimeout(poll,3000);
+    }
+  });
+  document.addEventListener('visibilitychange',()=>{if (args?.task_id && !document.hidden) poll()});
+  send('ui/initialize',{protocolVersion:'2026-01-26',appInfo:{name:'deleg8r',version:'1.0.0'},appCapabilities:{}},++seq);
+}
+if (card) connectCard();
+else {
+  $('form').onsubmit = e=>{
+    e.preventDefault();
+    token=$('form input').value;
+    $('form input').value='';
+    paused=false;
+    refresh();
+  };
+  $('aside input').oninput = list;
+  addEventListener('hashchange',refresh);
+  refresh();
+}
+</script>
+</html>

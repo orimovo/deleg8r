@@ -62,7 +62,7 @@ import tarfile
 from pathlib import Path, PurePosixPath
 
 folder = Path(sys.argv[1])
-names = {"delegate.py", "models.py", "models.json", "store.py", "installer.py", "install.sh", "README.md"}
+names = {"delegate.py", "models.py", "models.json", "store.py", "installer.py", "install.sh", "README.md", "progress.py", "plans.html"}
 seen = set()
 with tarfile.open(folder / "source.tar.gz", "r:gz") as archive:
     for member in archive:

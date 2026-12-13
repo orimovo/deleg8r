@@ -118,11 +118,12 @@ TOOLS = {
     ),
     "status": ("Return the current plan, worker reports, and dependency-ready step IDs.", object_schema(TASK)),
     "report": (
-        "Report running with a native worker agent_name before done. Include matrix results and optional cumulative worker token and tool counts as usage.",
+        "Report running with a native worker agent_name before done. List files actually changed in changed_paths. Include matrix results and optional cumulative worker token and tool counts as usage.",
         object_schema({**TASK, "revision": integer(1, 1000000), "step_id": string(16),
                        "status": choice("running", "done", "blocked"), "evidence": string(550, 0),
+                       "changed_paths": array(string(240), 50),
                        "tests": array(TEST_RESULT, 8), "agent_name": string(100), "usage": WORKER_USAGE},
-                      ("tests", "agent_name", "usage")),
+                      ("tests", "agent_name", "usage", "changed_paths")),
     ),
     "review": (
         "Verify required checks locally. Complex review sends prior work, snapshot, integration evidence "
@@ -816,8 +817,10 @@ def hook_context(client, thread, turn, route, routing):
             "hypothesis and sourced findings. Use handoff for ready steps with targeted approved memory_query "
             "or evidence_query for relevant prior steps. Spawn fresh native subagents without inherited chat, passing only their handoff "
             "and relevant checks. Workers must not delegate. Report running with real agent_name immediately, "
-            "then done with evidence, row IDs, snapshot and cumulative usage if known. If dispatch is unavailable, "
-            "report blocked with reason and disclose the fallback. Integrate and review. Verify only on complete."
+            "then done with evidence, changed_paths, row IDs, snapshot and cumulative usage if known. If dispatch is unavailable, "
+            "report blocked with reason and disclose the fallback. Integrate and review. Verify only on complete. "
+            "If inline cards are unavailable, show a compact plan checklist with the task ID, update it on "
+            "sign-off with agent names and elapsed times, and include the final verdict."
         )
     else:
         context += " For unrelated direct work, proceed in the native agent."
@@ -850,12 +853,29 @@ MAX_MESSAGE = 2 * 1024 * 1024
 
 
 def dispatch(store, config, client, method, params):
+    # Hook subprocesses never need the HTTP or browser modules.
+    if __package__:
+        from . import progress
+    else:
+        import progress
     if method == "initialize":
+        capabilities = params.get("capabilities")
+        extensions = capabilities.get("extensions") if isinstance(capabilities, dict) else None
+        extensions = extensions if isinstance(extensions, dict) else {}
+        store.inline_cards = "io.modelcontextprotocol/ui" in extensions
         offered = params.get("protocolVersion")
         return {"protocolVersion": offered if offered in PROTOCOLS else PROTOCOLS[0],
-                "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "task-delegation", "version": "0.1.0"}}
+                "capabilities": {"tools": {"listChanged": True}, "resources": {}}, "serverInfo": {"name": "task-delegation", "version": "0.1.0"}}
     if method == "ping":
         return {}
+    if method == "resources/list":
+        return {"resources": [progress.RESOURCE]}
+    if method == "resources/templates/list":
+        return {"resourceTemplates": []}
+    if method == "resources/read":
+        if params.get("uri") != progress.URI:
+            raise ValueError("Unknown resource")
+        return {"contents": [{**progress.RESOURCE, "text": progress.page(embedded=True)}]}
     if method == "tools/list":
         # Model overrides are client-wide, so listing tools needs no project or thread.
         _, base, _ = store.profiles(client, "")
@@ -866,11 +886,19 @@ def dispatch(store, config, client, method, params):
             models[tier] = model if isinstance(model, str) and re.fullmatch(
                 r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}", model
             ) else "unknown model"
-        return {"tools": [
+        tools = [
             {"name": name, "description": description.format(client=client, **models), "inputSchema": schema,
              "annotations": {"readOnlyHint": name in {"recall", "handoff", "status", "usage"}}}
             for name, (description, schema) in TOOLS.items()
-        ]}
+        ]
+        for tool in tools:
+            if tool["name"] in {"plan", "revise", "status"}:
+                tool["_meta"] = {"ui": {"resourceUri": progress.URI}}
+        if getattr(store, "inline_cards", False):
+            tools.append({"name": "plan_progress", "description": "Refresh a plan card",
+                          "inputSchema": object_schema(TASK), "annotations": {"readOnlyHint": True},
+                          "_meta": {"ui": {"visibility": ["app"]}}})
+        return {"tools": tools}
     if method == "tools/call":
         if not isinstance(params.get("name"), str):
             raise ValueError("Invalid tool name")
@@ -887,15 +915,37 @@ def dispatch(store, config, client, method, params):
             store.record_tool_call(name, link, success, thread, client, step, metrics=metrics)
 
         try:
+            if name == "plan_progress" and getattr(store, "inline_cards", False):
+                validate(arguments, object_schema(TASK))
+                data = progress.snapshot(store.db, task_id, (thread, client))
+                return {"content": [], "structuredContent": data}
             result = call_tool(store, config, client, name, arguments)
         except (OSError, ValueError, KeyError, sqlite3.Error) as error:
             message = str(error) if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else "Model or local storage unavailable"
             if name in TOOLS:
                 record(task_id, False, message)
             return {"content": [{"type": "text", "text": message}], "isError": True}
+        response = {}
+        signed = name == "report" and arguments.get("status") == "done"
+        if (name in {"plan", "revise", "status"} or signed) and result.get("task_id"):
+            try:
+                card = progress.snapshot(store.db, result["task_id"], (thread, client))
+                if signed:
+                    step = arguments["step_id"]
+                    clock = card["times"].get(step, {})
+                    if card["revision"] == result["revision"] and clock.get("end") and clock.get("start"):
+                        result["signoff"] = {"agent": card["reports"][step].get("agent_name"),
+                                             "seconds": round(clock["end"] - clock["start"], 2)}
+                elif getattr(store, "inline_cards", False):
+                    response["_meta"] = {"plan": card}
+                else:
+                    result["progress"] = {k: card[k] for k in ("state", "started", "times", "review")}
+            except (sqlite3.Error, ValueError):
+                pass  # A display failure must never trigger a second planning call.
         text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         record(result.get("task_id", task_id), True, text, arguments.get("step_id"))
-        return {"content": [{"type": "text", "text": text}]}
+        response["content"] = [{"type": "text", "text": text}]
+        return response
     raise LookupError(method)
 
 
@@ -980,6 +1030,7 @@ def serve(store, config, client, root=None, db=None):
                             raise ValueError("Unexpected release target")
                         if generation is not None or target != release:
                             candidate, settings, connection = load_release(target, root, db)
+                            connection.inline_cards = getattr(store, "inline_cards", False)
                             store.db.close()
                             if loaded:
                                 unload_release(loaded)
