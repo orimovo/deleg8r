@@ -20,6 +20,8 @@ strong{font-size:20px;letter-spacing:-1px}
 #layout{display:grid;grid-template-columns:300px minmax(0,1fr);min-height:calc(100vh - 65px)}
 aside{background:#212438;color:white;padding:26px 18px}
 input{width:100%;min-width:0}
+.criterion{display:flex;align-items:baseline;gap:8px}
+.criterion input{width:auto;flex:none;margin:0;accent-color:var(--good)}
 aside input{background:#30344d;border-color:#464a65;margin:12px 0}
 aside input::placeholder{color:#c8cae0}
 nav{max-height:calc(100vh - 210px);overflow:auto}
@@ -67,11 +69,14 @@ main{display:flex;flex-direction:column;gap:18px;padding:26px 32px}
 .tone{color:var(--tone)}
 .warn{color:var(--warn)}
 .label{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
-.next{margin:0 0 6px 40px;display:flex;gap:6px;align-items:center;font-size:12px;font-weight:700;color:var(--muted)}
+.next{position:relative;padding:0 0 6px 40px;display:flex;gap:6px;align-items:center;font-size:12px;font-weight:700;color:var(--muted)}
 .step{display:grid;grid-template-columns:28px minmax(0,1fr);gap:12px}
 .rail{display:flex;flex-direction:column;align-items:center}
 .dot{width:28px;height:28px;margin-top:5px;border-radius:50%;border:2px solid var(--tone);background:color-mix(in srgb,var(--tone) 14%,transparent);color:var(--tone);display:grid;place-items:center;flex:none}
-.rail i{flex:1;width:2px;min-height:6px;background:var(--line)}
+.rail i{flex:1;width:2px;background:var(--line)}
+/* Bridge the next dot's top inset, including any wrapped dependency label. */
+.step+.step>.rail::before,.next+.step>.rail::before{content:"";width:2px;height:5px;margin-bottom:-5px;background:var(--line)}
+.next::before{content:"";position:absolute;inset:0 auto 0 13px;width:2px;background:var(--line)}
 .step:last-child>.rail i{display:none}
 .box{min-width:0;border-radius:12px;border:1px solid transparent;background:var(--soft);margin-bottom:10px}
 .step[data-state=pending]>.box{background:none;border-color:var(--line)}
@@ -113,9 +118,9 @@ main{display:flex;flex-direction:column;gap:18px;padding:26px 32px}
 .event span{flex:1;min-width:0}
 .checks>.head{display:flex;align-items:center;gap:10px;padding:6px 0;font-weight:700}
 .checks>.head span:first-of-type{flex:1}
-.dots{display:flex;gap:4px}
+.dots{display:flex;gap:4px;flex-wrap:wrap;max-width:45%}
 .dots i{width:16px;height:6px;border-radius:3px;background:var(--line)}
-.dots i:is(.passed,.failed,.blocked){background:var(--tone)}
+.dots i:is(.passed,.failed,.blocked,.running){background:var(--tone)}
 .list{border:1px solid var(--line);border-radius:12px;overflow:hidden}
 .list .item+.item{border-top:1px solid var(--line)}
 .item>.head{display:flex;align-items:center;gap:12px}
@@ -133,11 +138,12 @@ main{display:flex;flex-direction:column;gap:18px;padding:26px 32px}
 #loading i{flex:none;width:30px;height:30px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin .85s linear infinite}
 #loading.leaving{position:absolute;left:0;right:0;pointer-events:none}
 [data-mode=card] body{background:var(--surface);font-size:13px}
-[data-mode=card] header{padding:6px 14px;gap:6px;border:0}
-[data-mode=card] header :is(.logo,.sub){display:none}
+[data-mode=card] #loading{max-width:none;padding-inline:6px}
+[data-mode=card] header{padding:4px 6px 0;gap:6px;border:0}
+[data-mode=card] header :is(.logo,.sub,strong){display:none}
 [data-mode=card] strong{font-size:13px;letter-spacing:0}
 [data-mode=card] #feed{font-size:11px}
-[data-mode=card] main{padding:2px 14px 12px;gap:12px}
+[data-mode=card] main{max-width:none;padding:2px 6px 12px;gap:12px}
 [data-mode=card] h1{font-size:17px}
 [data-mode=card] .ring{width:44px;height:44px}
 [data-mode=card] .goal{-webkit-line-clamp:2}
@@ -270,6 +276,20 @@ function stepDetails(parent, task, step) {
   element(block(body,'Brief'),'p',step.brief || 'No brief recorded');
   if (report.evidence) element(block(body,status==='blocked'?'What is wrong':status==='done'?'Result':'Latest note'),'p',report.evidence);
   if (step.done_when) element(block(body,'Done when'),'p',step.done_when);
+  const criteria = (task.checks||[]).filter(check=>check.step_id===step.id);
+  if (criteria.length) {
+    const list = block(body,'Acceptance criteria');
+    for (const check of criteria) {
+      const outcome = task.tests[check.id]?.outcome || 'pending';
+      const line = element(list,'p',null,'criterion');
+      const mark = element(line,'input');
+      mark.type = 'checkbox';
+      mark.disabled = true;
+      mark.checked = outcome==='passed';
+      mark.setAttribute('aria-label',check.scenario);
+      element(line,'span',check.scenario+' · '+outcome.replaceAll('_',' '));
+    }
+  }
   if (step.needs?.length) element(block(body,'Depends on'),'p',step.needs.join(', '));
   if (report.changed_paths?.length) {
     const files = element(block(body,'Changed files'),'div',null,'meta');
@@ -382,6 +402,9 @@ function inlineFold(box,button,key,details) {
     set(value);
   };
 }
+function outstanding(task,step) {
+  return (task.checks||[]).filter(c=>c.step_id===step.id && task.tests[c.id]?.outcome!=='passed').length;
+}
 function stepRow(parent, task, step, before) {
   const report = task.reports[step.id] || {}, clock = task.times[step.id] || {};
   const status = statusOf(task,step), done = status==='done';
@@ -397,6 +420,9 @@ function stepRow(parent, task, step, before) {
   head.type = 'button';
   const top = element(head,'span',null,'top');
   element(top,'b',step.id);
+  const remaining = outstanding(task,step);
+  if (remaining) element(top,'small',remaining+' unchecked');
+  else if (report.retained_from) element(top,'small','Retained from r'+report.retained_from);
   const pill = element(top,'span',null,'pill');
   icon(pill,status,14,done?'Done':undefined);
   if (!done) element(pill,'span',WORDS[status]||status);
@@ -411,7 +437,7 @@ function stepRow(parent, task, step, before) {
 }
 function timeline(task, before) {
   const list = element(main,'div',null,'timeline');
-  const over = step => statusOf(task,step)==='done';
+  const over = step => statusOf(task,step)==='done' && !outstanding(task,step);
   for (let i=0; i<task.steps.length;) {
     let j = i;
     while (card && j<task.steps.length && over(task.steps[j])) j++;
@@ -453,6 +479,12 @@ function headline(task) {
   if (verdict) return {title:'Review: '+verdict.replaceAll('_',' '), need:'Needs you', alert:true,
     reason:task.review.result.finding || task.review.evidence};
   if (running>=0) return {title:'Working on step '+(running+1)+' of '+total, need:'Nothing needs you'};
+  if (task.state==='integrating') {
+    const failed = task.checks.some(c=>c.required==='yes' && task.tests[c.id]?.outcome==='failed');
+    const active = Object.values(task.tests).some(t=>t.outcome==='running');
+    return {title:active?'Running integration checks':failed?'Required check failed':'Integration and verification',
+            need:'Host verification'};
+  }
   if (task.done===total && total) return {title:'Waiting for review', need:'Nothing needs you'};
   return {title:task.done ? task.done+' of '+total+' steps done' : 'Not started', need:'Nothing needs you'};
 }
@@ -479,7 +511,8 @@ function checks(task) {
   const head = element(section,'button',null,'head');
   head.type = 'button';
   icon(head,'shield',16);
-  element(head,'span','Plan checks: '+(ran ? passed+' of '+task.checks.length+' passed' : '0 of '+task.checks.length+' run'));
+  const active = task.checks.filter(c=>outcome(c)==='running').length;
+  element(head,'span',(active ? active+' running · ' : 'Plan checks · ')+(ran ? passed+' of '+task.checks.length+' passed' : '0 of '+task.checks.length+' run'));
   const dots = element(head,'span',null,'dots');
   dots.setAttribute('aria-hidden','true');
   for (const check of task.checks) element(dots,'i',null,outcome(check));
@@ -506,11 +539,11 @@ function checks(task) {
     const button = element(item,'button',null,'head');
     button.type = 'button';
     const mark = element(button,'span',null,'tone');
-    icon(mark, value==='passed' ? 'passed' : ['failed','blocked'].includes(value) ? 'failed' : 'none', 18,
+    icon(mark, value==='running' ? 'running' : value==='passed' ? 'passed' : ['failed','blocked'].includes(value) ? 'failed' : 'none', 18,
       value==='pending' ? 'Not run' : value);
     const text = element(button,'span',null,'text');
     element(text,'b',check.scenario || check.id);
-    element(text,'small',check.id);
+    element(text,'small',(check.step_id ? check.step_id+' / ' : '')+check.id+' · '+value.replaceAll('_',' '));
     icon(element(button,'span',null,'chevron'),'chevron',16);
     toggle(item,button,'check/'+check.id,parent=>checkDetails(parent,task,check));
   }
@@ -578,6 +611,24 @@ function draw(task, force=false) {
       element(block(body,'Checked against'),'p',review.snapshot);
     });
   }
+  if (!task.review && task.done===task.steps.length)
+    element(main,'small',task.state==='integrating'?'Final review pending verification':'Ready for final review');
+  if (task.history?.length) {
+    const history = element(main,'details');
+    history.open = opened.has('history');
+    const summary = element(history,'summary','Revision '+task.revision+' · View history');
+    summary.onclick = ()=>{ opened[history.open?'delete':'add']('history'); };
+    for (const [id,change] of Object.entries(task.changes||{}))
+      element(history,'small',id+' · '+change).style.display='block';
+    for (const rev of task.history) {
+      const section = element(history,'div',null,'box');
+      const time = rev.start==null ? '' : ' · '+duration(rev.start,rev.end);
+      element(section,'b','Revision '+rev.revision+time+' · '+rev.passed+'/'+rev.checks+' checks passed'+
+        (rev.verdict?' · '+rev.verdict.replaceAll('_',' '):''));
+      element(section,'p',rev.goal);
+      element(section,'small',Object.entries(rev.steps).map(([id,state])=>id+' ('+state+')').join(' · '));
+    }
+  }
   element(main,'small','Task '+task.id+' · started '+stamp(task.started));
   if (focus) Array.from(layout.querySelectorAll('button[data-key]')).find(n=>n.dataset.key===focus)?.focus({preventScroll:true});
 }
@@ -638,14 +689,16 @@ function mergeProgress(current, data, id) {
   const statuses = Object.values(next.reports).map(report=>report.status);
   if (statuses.some(s=>!['running','blocked','done'].includes(s)) ||
       next.done!==statuses.filter(s=>s==='done').length ||
-      Object.entries(next.tests).some(([key,t])=>!checks.has(key) || !['passed','failed','not_run'].includes(t.outcome)) ||
+      Object.entries(next.tests).some(([key,t])=>!checks.has(key) || !['running','passed','failed','not_run'].includes(t.outcome)) ||
       Object.values(next.events).some(events=>!Array.isArray(events)) ||
       Object.values(next.times).some(t=>!record(t))) invalid();
   const verdict = next.review?.result?.verdict;
   if (next.review!==null && (!['complete','needs_work','blocked'].includes(verdict) ||
       !Number.isFinite(next.review.created) || typeof next.review.snapshot!=='string')) invalid();
+  const integrating = Object.values(next.tests).some(t=>t.outcome==='running') ||
+    next.checks.some(c=>c.required==='yes' && next.tests[c.id]?.outcome!=='passed');
   const state = verdict || (statuses.includes('blocked') ? 'blocked' : statuses.includes('running') ? 'running' :
-      next.done===steps.size ? 'awaiting review' : 'pending');
+      next.done===steps.size ? (integrating?'integrating':'awaiting review') : 'pending');
   if (next.state!==state) invalid();
   return next;
 }
@@ -666,7 +719,7 @@ function since(id) {
 function delay() {
   if (resync) return 1000;
   if (lastTask?.state==='complete') return card ? 15000 : 3000;
-  return ['pending','running','awaiting review'].includes(lastTask?.state) ? 1000 : 2500;
+  return ['pending','running','integrating','awaiting review'].includes(lastTask?.state) ? 1000 : 2500;
 }
 async function get(path, tag) {
   const headers = token ? {Authorization:'Bearer '+token} : {};

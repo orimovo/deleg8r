@@ -20,7 +20,7 @@ MAPS = ("reports", "tests", "times", "events")
 # the step/check IDs from the full revision. Only a review may be cleared.
 _VERSION = {"type": "string", "pattern": "^" + CURSOR + "$"}
 _CHANGES = {
-    "cursor": _VERSION, "state": {"enum": ["pending", "running", "blocked", "awaiting review",
+    "cursor": _VERSION, "state": {"enum": ["pending", "running", "blocked", "integrating", "awaiting review",
                                          "complete", "needs_work"]},
     "done": {"type": "integer", "minimum": 0},
     "review": {"type": ["object", "null"]},
@@ -29,6 +29,7 @@ _CHANGES = {
 _FULL = {**_CHANGES, "kind": {"const": "full"}, "id": {"type": "string"}, "revision": {"type": "integer"},
          "client": {"type": "string"}, "tier": {"type": "string"}, "goal": {"type": "string"},
          "planner": {"type": ["object", "null"]}, "started": {"type": ["number", "null"]},
+         "history": {"type": "array"}, "changes": {"type": "object"},
          "steps": {"type": "array"}, "checks": {"type": "array"}}
 OUTPUT_SCHEMA = {"type": "object", "oneOf": [
     {"properties": _FULL, "required": list(_FULL), "additionalProperties": False},
@@ -62,7 +63,10 @@ class Updates:
                 self.recent.popitem(last=False)
         if not previous or previous["id"] != task_id or previous["revision"] != current["revision"]:
             return current
-        # Static assignments only change on a new revision. Within a revision
+        # An append changes the plan in place. Send its new shape to every active card.
+        if previous["steps"] != current["steps"] or previous["checks"] != current["checks"]:
+            return current
+        # Within a revision
         # map entries are replaced by ID, never partially merged or deleted.
         change = dict(kind="delta", base=since, cursor=current["cursor"],
                       state=current["state"], done=current["done"])
@@ -74,6 +78,30 @@ class Updates:
         if previous["review"] != current["review"]:
             change["review"] = current["review"]
         return change
+
+
+def revision_history(db, task_id):
+    # Summaries only. The local task export holds the full historical evidence.
+    rows = db.execute("""
+        SELECT r.*, (SELECT min(created) FROM activity a WHERE a.task_id=r.task_id
+                     AND a.revision=r.revision AND a.kind IN ('plan','revise')) started,
+               (SELECT result FROM task_reviews v JOIN review_versions g ON g.review_id=v.id
+                WHERE v.task_id=r.task_id AND v.revision=r.revision
+                AND g.generation=r.generation ORDER BY v.id DESC LIMIT 1) verdict
+        FROM revision_archive r WHERE r.task_id=? ORDER BY revision DESC LIMIT 20
+    """, (task_id,))
+    result = []
+    for row in rows:
+        plan = json.loads(row["plan"])
+        reports = json.loads(row["reports"])
+        tests = json.loads(row["tests"])
+        result.append(dict(revision=row["revision"], goal=plan["goal"], start=row["started"],
+                           end=row["created"], verdict=json.loads(row["verdict"] or "{}").get("verdict"),
+                           steps={s["id"]: reports.get(s["id"], {}).get("status", "pending")
+                                  for s in plan["steps"]},
+                           passed=sum(t["outcome"] == "passed" for t in tests.values()),
+                           checks=len(plan.get("test_matrix", []))))
+    return result
 
 
 def snapshot(db, task_id, owner=None, since=None):
@@ -99,16 +127,20 @@ def snapshot(db, task_id, owner=None, since=None):
             """SELECT t.*, v.results FROM tasks t LEFT JOIN verification v ON v.task_id=t.id
                WHERE t.id=?""", (task_id,)
         ).fetchone()
-        key = (task_id, row["revision"])
         plan = json.loads(row["plan"])
         reports = json.loads(row["reports"])
         tests = json.loads(row["results"] or "{}")
         started = None
         times, events = {}, {}
+        origins = {step: report.get("retained_from", row["revision"]) for step, report in reports.items()}
+        revisions = sorted(set(origins.values()) | {row["revision"]})
         for event in db.execute(
-            """SELECT kind,created,step_id,detail,agent_name FROM activity
-               WHERE task_id=? AND revision=? ORDER BY id""", key
+            f"""SELECT revision,kind,created,step_id,detail,agent_name FROM activity
+                WHERE task_id=? AND revision IN ({','.join('?' for _ in revisions)}) ORDER BY id""",
+            (task_id, *revisions)
         ):
+            if event["revision"] != origins.get(event["step_id"], row["revision"]):
+                continue
             if event["kind"] in ("plan", "revise"):
                 started = event["created"]
             elif event["kind"] == "step":
@@ -129,9 +161,15 @@ def snapshot(db, task_id, owner=None, since=None):
             review["result"] = json.loads(review["result"])
         states = [reports.get(step["id"], {}).get("status", "pending") for step in plan["steps"]]
         state = next((s for s in ("blocked", "running", "pending") if s in states), "awaiting review")
+        if state == "awaiting review" and (any(t["outcome"] == "running" for t in tests.values())
+                or any(c.get("required") == "yes" and tests.get(c["id"], {}).get("outcome") != "passed"
+                       for c in plan.get("test_matrix", []))):
+            state = "integrating"
         if review:
             state = review["result"]["verdict"]
         return dict(kind="full", cursor=cursor, id=task_id, client=row["client"], tier=row["tier"],
+                    changes=plan.get("changes", {}),
+                    history=revision_history(db, task_id) if "changes" in plan else [],
                     revision=row["revision"], planner=plan.get("planner"),
                     goal=plan.get("goal", task_id), steps=plan["steps"], checks=plan.get("test_matrix", []),
                     reports=reports, tests=tests, times=times, events=events, started=started, review=review,

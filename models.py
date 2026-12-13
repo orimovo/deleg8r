@@ -46,14 +46,17 @@ def validate(value, schema, label="input"):
     if kind == "object":
         fields = schema["properties"]
         if value.keys() - fields.keys() or set(schema["required"]) - value.keys():
-            raise ValueError(f"{label} has missing or unknown fields")
+            missing = sorted(set(schema["required"]) - value.keys())
+            unknown = sorted(value.keys() - fields.keys())
+            raise ValueError(f"{label} has missing or unknown fields (missing: {missing}, unknown: {unknown[:8]})")
         for key, item in value.items():
             validate(item, fields[key], f"{label}.{key}")
     elif kind == "array":
         if schema is PLAN["properties"]["steps"] and len(value) > schema["maxItems"]:
             raise PlanSizeError("The plan has too many steps")
         if not schema["minItems"] <= len(value) <= schema["maxItems"]:
-            raise ValueError(f"{label} has an invalid number of entries")
+            error = PlanSizeError if label.startswith("model response.") else ValueError
+            raise error(f"{label} has an invalid number of entries ({len(value)}, expected {schema['minItems']}–{schema['maxItems']})")
         for index, item in enumerate(value):
             validate(item, schema["items"], f"{label}[{index}]")
     elif kind == "integer":
@@ -63,7 +66,8 @@ def validate(value, schema, label="input"):
         if value not in schema["enum"]:
             raise ValueError(f"{label} has an unsupported value")
     elif not schema["minLength"] <= len(value.strip()) <= len(value) <= schema["maxLength"]:
-        raise ValueError(f"{label} has an invalid length (expected {schema['minLength']}–{schema['maxLength']} characters)")
+        error = PlanSizeError if label.startswith("model response.") else ValueError
+        raise error(f"{label} has an invalid length ({len(value)}, expected {schema['minLength']}–{schema['maxLength']} characters)")
 
 
 def provider_schema(schema):

@@ -2,6 +2,8 @@
 
 import contextlib
 import fcntl
+import hashlib
+from datetime import datetime
 import json
 import os
 import re
@@ -12,9 +14,9 @@ import uuid
 from pathlib import Path
 
 if __package__:
-    from .models import valid_worker_model
+    from .models import measured_tokens, valid_worker_model
 else:
-    from models import valid_worker_model
+    from models import measured_tokens, valid_worker_model
 
 
 SCHEMA = """
@@ -122,6 +124,15 @@ CREATE TABLE IF NOT EXISTS model_usage (
 );
 CREATE INDEX IF NOT EXISTS model_usage_task ON model_usage(task_id);
 CREATE INDEX IF NOT EXISTS model_usage_turn ON model_usage(thread, client, turn);
+CREATE TABLE IF NOT EXISTS revision_archive (
+    task_id TEXT NOT NULL, revision INTEGER NOT NULL, created REAL NOT NULL, generation INTEGER NOT NULL,
+    plan TEXT NOT NULL, reports TEXT NOT NULL, tests TEXT NOT NULL,
+    PRIMARY KEY(task_id,revision)
+);
+CREATE TABLE IF NOT EXISTS worker_sessions (
+    task_id TEXT NOT NULL, revision INTEGER NOT NULL, step_id TEXT NOT NULL,
+    models TEXT NOT NULL, duration_ms INTEGER NOT NULL, PRIMARY KEY(task_id,revision,step_id)
+);
 CREATE TABLE IF NOT EXISTS worker_usage (
     task_id TEXT NOT NULL,
     revision INTEGER NOT NULL,
@@ -249,6 +260,27 @@ def write_project_file(directory, data):
             os.unlink(tmp, dir_fd=directory)
 
 
+def revision_changes(previous, plan, rerun):
+    old = {s["id"]: s for s in previous["plan"]["steps"]}
+    changes = {key: "retired" for key in old}
+    retained = {}
+    if rerun - {s["id"] for s in plan["steps"]}:
+        raise ValueError("rerun must refer to steps in the revised plan")
+    # Plan validation orders dependencies before their consumers.
+    for step in plan["steps"]:
+        key = step["id"]
+        report = previous["reports"].get(key, {})
+        if key not in old:
+            changes[key] = "added"
+        elif (key not in rerun and step == old[key] and report.get("status") == "done"
+              and all(dep in retained for dep in step.get("needs", []))):
+            changes[key] = "retained"
+            retained[key] = dict(report, retained_from=report.get("retained_from", previous["revision"]))
+        else:
+            changes[key] = "modified" if key in rerun or step != old[key] or report.get("status") == "done" else "pending"
+    return changes, retained
+
+
 def ready_steps(task, parallel):
     reports = task["reports"]
     slots = max(0, parallel - sum(r["status"] == "running" for r in reports.values()))
@@ -277,6 +309,79 @@ def merge_worker_usage(old, usage):
     ):
         raise ValueError("Supply unique cumulative tool counts without decreases")
     return usage
+
+
+def transcript_candidates(client, thread, windows):
+    """Only open local native worker logs belonging to this parent session."""
+    if client == "codex":
+        root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+        days = {time.strftime("%Y/%m/%d", time.gmtime(start - offset))
+                for start, end in windows for offset in (0, 300)}
+        paths = (p for day in days for p in (root / day).glob("rollout-*.jsonl"))
+    elif client == "claude":
+        root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+        paths = root.glob("*/*/subagents/agent-*.jsonl")
+    else:
+        return
+    for path in paths:
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, KeyError):
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+                continue
+            if client == "claude":
+                parent = path.parent.parent.name
+                names = [path.stem.removeprefix("agent-")]
+                session = names[0]
+            else:
+                with path.open("rb") as stream:
+                    first = json.loads(stream.readline(1024 * 1024))
+                if first.get("type") != "session_meta":
+                    continue
+                meta = first["payload"]
+                source = meta.get("source")
+                spawn = source.get("subagent", {}).get("thread_spawn", {}) if isinstance(source, dict) else {}
+                parent = meta.get("parent_thread_id") or spawn.get("parent_thread_id")
+                names = [meta.get(k) or spawn.get(k) for k in ("agent_path", "agent_nickname")]
+                session = meta["id"]
+            if isinstance(parent, str) and parent and session and hashlib.sha256(f"{client}\0{parent}".encode()).hexdigest()[:32] == thread:
+                yield path, names, parent, session
+
+
+def transcript_measurement(client, path, parent, session):
+    # Codex emits cumulative counters. Claude can stream the same message ID repeatedly.
+    messages, models = {}, set()
+    first = last = None
+    with path.open("rb") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if event.get("timestamp"):
+                stamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp()
+                if first is None:
+                    first = stamp
+                last = stamp
+            if client == "codex":
+                payload = event.get("payload", {})
+                if event.get("type") == "turn_context":
+                    models.add(payload.get("model"))
+                if event.get("type") == "event_msg" and payload.get("type") == "token_count":
+                    counts = (payload.get("info") or {}).get("total_token_usage")
+                    if counts:
+                        messages[session] = measured_tokens(client, counts)
+            elif event.get("type") == "assistant":
+                if event.get("sessionId") != parent or event.get("agentId") != session:
+                    return
+                message = event["message"]
+                if message.get("usage"):
+                    models.add(message.get("model"))
+                    messages[message["id"]] = measured_tokens(client, message["usage"])
+    if not messages or first is None or last < first:
+        return
+    keys = set.intersection(*(set(m) for m in messages.values()))
+    totals = {key: sum(m[key] for m in messages.values()) for key in keys
+              if key in ("input_tokens", "output_tokens", "cached_input_tokens")}
+    if {"input_tokens", "output_tokens"} <= totals.keys():
+        return first, last, totals, sorted(m for m in models if valid_worker_model(m))
 
 
 class Store:
@@ -433,7 +538,68 @@ class Store:
             (time.time(), kind, client, detail, task_id, revision, step_id, agent_name),
         ).lastrowid
 
+    def collect_worker_usage(self, thread, client, task_id=None):
+        """Match a unique worker session to a completed assignment, never to a host step."""
+        if not re.fullmatch("[0-9a-f]{32}", thread) or os.environ.get("DELEG8R_TRANSCRIPTS") == "0":
+            return
+        pending = {}
+        for row in self.db.execute("""
+            SELECT a.task_id,a.revision,a.step_id,a.agent_name,
+                   min(CASE WHEN a.detail='running' THEN a.created END) start,
+                   max(CASE WHEN a.detail='done' THEN a.created END) end, w.usage
+            FROM activity a JOIN tasks t ON t.id=a.task_id
+            LEFT JOIN worker_usage w ON w.task_id=a.task_id AND w.revision=a.revision AND w.step_id=a.step_id
+            WHERE t.thread=? AND t.client=? AND a.kind='step' AND a.agent_name IS NOT NULL
+            AND a.agent_name NOT IN ('Local Codex','Local Claude')
+            GROUP BY a.task_id,a.revision,a.step_id,a.agent_name
+            HAVING start IS NOT NULL AND end IS NOT NULL
+        """, (thread, client)):
+            pending[tuple(row[:3])] = row
+        targets = {k for k, r in pending.items() if (not task_id or k[0] == task_id)
+                   and not {"input_tokens", "output_tokens"} <= json.loads(r["usage"] or "{}").keys()}
+        if not targets:
+            return
+        matches = {}
+        windows = [(pending[k]["start"], pending[k]["end"]) for k in targets]
+        for path, names, parent, session in transcript_candidates(client, thread, windows):
+            possible = [k for k, row in pending.items() if row["agent_name"] in names]
+            if not targets.intersection(possible):
+                continue
+            try:
+                result = transcript_measurement(client, path, parent, session)
+                if not result:
+                    continue
+                first, last, usage, models = result
+                keys = [k for k in possible if pending[k]["start"] - 300 <= first <= pending[k]["end"]
+                        and pending[k]["start"] - 30 <= last <= pending[k]["end"] + 60]
+                if len(keys) == 1 and keys[0] in targets:
+                    matches.setdefault(keys[0], []).append((usage, models, round(1000 * (last - first))))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                continue
+        for key, hits in matches.items():
+            if len(hits) != 1:
+                continue
+            usage, models, duration_ms = hits[0]
+            row = pending[key]
+            old = json.loads(row["usage"] or "{}")
+            try:
+                merged = merge_worker_usage(old, {**old, **usage})
+            except ValueError:
+                continue
+            updated = self.db.execute("""
+                INSERT INTO worker_usage VALUES (?,?,?,?,?)
+                ON CONFLICT(task_id,revision,step_id) DO UPDATE SET usage=excluded.usage
+                WHERE worker_usage.usage IS ?
+            """, (*key, row["agent_name"], json.dumps(merged), row["usage"]))
+            if not updated.rowcount:
+                continue
+            self.db.execute("INSERT OR IGNORE INTO worker_sessions VALUES (?,?,?,?,?)",
+                            (*key, json.dumps(models), duration_ms))
+
     def usage_summary(self, thread, client, task_id=None):
+        if not self.db.in_transaction:
+            with self.db:
+                self.collect_worker_usage(thread, client, task_id)
         scope = (thread, client)
         clause = " AND task_id=?" if task_id else ""
         params = (*scope, task_id) if task_id else scope
@@ -498,7 +664,29 @@ class Store:
         saved = 0
         if skipped:
             saved = round(sum(samples) * sum(skipped.values()) / len(samples)) if samples else None
-        return {"phases": phases, "workers": workers, "totals": totals,
+        sessions = [dict(task_id=r[0], revision=r[1], step_id=r[2], models=json.loads(r[3]), duration_ms=r[4])
+                    for r in self.db.execute("SELECT s.* FROM worker_sessions s JOIN tasks ON tasks.id=s.task_id "
+                                             "WHERE thread=? AND client=?" + clause, params)]
+        comparisons = {}
+        if task_id:
+            for event in self.db.execute("""
+                SELECT a.revision,min(a.created) started,max(a.created) ended,
+                       count(DISTINCT CASE WHEN a.kind='step' AND a.detail='done' THEN a.step_id END) finished
+                FROM activity a JOIN tasks t ON t.id=a.task_id
+                WHERE a.task_id=? AND t.thread=? AND t.client=? GROUP BY a.revision ORDER BY a.revision
+            """, (task_id, thread, client)):
+                comparisons[str(event["revision"])] = dict(
+                    seconds_to_last_event=round(event["ended"] - event["started"], 3),
+                    signed_off=event["finished"], measured_steps=0, known_worker_tokens=0, cached_input_tokens=0)
+            for row in self.db.execute("SELECT revision,usage FROM worker_usage WHERE task_id=?", (task_id,)):
+                target = comparisons.get(str(row["revision"]))
+                if target is None:
+                    continue
+                measured = json.loads(row["usage"])
+                target["measured_steps"] += {"input_tokens", "output_tokens"} <= measured.keys()
+                target["known_worker_tokens"] += measured.get("input_tokens", 0) + measured.get("output_tokens", 0)
+                target["cached_input_tokens"] += measured.get("cached_input_tokens", 0)
+        return {"revision_comparison": comparisons, "worker_sessions": sessions, "phases": phases, "workers": workers, "totals": totals,
                 "coordination": coordination, "by_agent": by_agent,
                 "step_tokens": {"reported": steps, "complete": complete_steps,
                                 "missing_or_partial": max(0, steps - complete_steps)},
@@ -595,6 +783,10 @@ class Store:
 
     def export_task(self, task_id):
         with self.db:
+            owner = self.db.execute("SELECT thread,client FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if owner:
+                self.collect_worker_usage(*owner, task_id)
+        with self.db:
             self.db.execute("BEGIN")
             owner = self.db.execute("SELECT thread,client FROM tasks WHERE id=?", (task_id,)).fetchone()
             if owner is None:
@@ -620,7 +812,11 @@ class Store:
             )]
             for record in (*usage, *workers):
                 record["usage"] = json.loads(record["usage"])
-            return {"task_id": task_id, "client": task["client"], "tier": task["tier"],
+            history = [dict(revision=r["revision"], ended=r["created"],
+                            **{k: json.loads(r[k]) for k in ("plan", "reports", "tests")})
+                       for r in self.db.execute("SELECT * FROM revision_archive WHERE task_id=? ORDER BY revision",
+                                                (task_id,))]
+            return {"history": history, "task_id": task_id, "client": task["client"], "tier": task["tier"],
                     "revision": task["revision"], "plan": task["plan"], "reports": task["reports"],
                     "tests": task["tests"], "reviews": reviews, "model_calls": usage, "tool_calls": calls,
                     "worker_usage": workers,
@@ -743,19 +939,39 @@ class Store:
             self.link_prompt(thread, client, turn, task_id, None)
             return task
 
-    def revise(self, previous, tier, plan, turn=None, model_call=None):
+    def append_work(self, previous, plan, turn):
         with self.db:
             changed = self.db.execute(
-                """UPDATE tasks SET tier=?,revision=revision+1,generation=generation+1,plan=?,reports='{}'
+                "UPDATE tasks SET plan=?,generation=generation+1 WHERE id=? AND revision=? AND generation=?",
+                (json.dumps(plan), previous["id"], previous["revision"], previous["generation"]))
+            if not changed.rowcount:
+                raise ValueError("Progress changed while appending. Fetch status and retry.")
+            self.bind_prompt_task(previous["thread"], turn, previous["id"])
+            self.link_prompt(previous["thread"], previous["client"], turn, previous["id"], None)
+            self.record_activity("append", previous["client"], "added", task_id=previous["id"],
+                                 revision=previous["revision"])
+        return self.get_task(previous["thread"], previous["client"], previous["id"])
+
+    def revise(self, previous, tier, plan, turn=None, model_call=None, rerun=()):
+        changes, reports = revision_changes(previous, plan, set(rerun))
+        plan = dict(plan, changes=changes)
+        with self.db:
+            changed = self.db.execute(
+                """UPDATE tasks SET tier=?,revision=revision+1,generation=generation+1,plan=?,reports=?
                    WHERE id=? AND generation=?""",
-                (tier, json.dumps(plan), previous["id"], previous["generation"]),
+                (tier, json.dumps(plan), json.dumps(reports), previous["id"], previous["generation"]),
             ).rowcount
             if not changed:
                 raise ValueError("Progress changed during replanning. Fetch status and retry.")
+            self.db.execute("INSERT INTO revision_archive VALUES (?,?,?,?,?,?,?)",
+                            (previous["id"], previous["revision"], time.time(), previous["generation"],
+                             json.dumps(previous["plan"]), json.dumps(previous["reports"]),
+                             json.dumps(previous["tests"])))
             old_rows = {row["id"]: row for row in previous["plan"].get("test_matrix", [])}
             retained = {
                 row["id"]: previous["tests"][row["id"]] for row in plan["test_matrix"]
                 if row == old_rows.get(row["id"]) and row["id"] in previous["tests"]
+                and previous["tests"][row["id"]]["outcome"] != "running"
             }
             self.save_tests(previous["id"], retained)
             self.bind_prompt_task(previous["thread"], turn, previous["id"])
@@ -807,6 +1023,8 @@ class Store:
             reports = task["reports"]
             update = {"status": status, "evidence": evidence}
             previous = reports.get(step_id, {})
+            if "retained_from" in previous:
+                raise ValueError("Step already retained. Use revise with rerun to repeat it.")
             if changed_paths is None:
                 changed_paths = previous.get("changed_paths")
             if changed_paths is not None:

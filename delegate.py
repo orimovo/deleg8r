@@ -69,7 +69,7 @@ TASK = {"thread": THREAD, "task_id": string(32)}
 PROGRESS_INPUT = object_schema({**TASK, "since": string(100)}, ("since",))
 REPORT_OUTPUT = object_schema({
     "task_id": TASK["task_id"], "revision": integer(1, 1000000),
-    "ready": array(string(16), 4), "done": integer(0, 4), "total": integer(0, 4),
+    "ready": array(string(16), 4), "done": integer(0, 32), "total": integer(0, 32),
     "step": object_schema({
         "id": string(16), "status": choice("running", "blocked", "done"),
         "agent_name": {"type": ["string", "null"]}, "agent_model": {"type": ["string", "null"]},
@@ -134,18 +134,34 @@ TOOLS = {
         "focused ({focused}) and complex ({complex}). Use only approved data.",
         object_schema({"thread": THREAD, **PLAN_INPUT, "proposal": PROPOSAL}, ("memory_query", "turn", "proposal")),
     ),
+    "append": (
+        "Add steps, acceptance criteria on existing steps, or plan checks in place. Send only additions "
+        "with fresh IDs. Criteria create required unchecked tests. Keep current workers and revision.",
+        object_schema({**TASK, "revision": integer(1, 1000000), "turn": string(160),
+                       "steps": array(PLAN["properties"]["steps"]["items"], 4),
+                       "criteria": array(object_schema({"step_id": string(16), "id": string(16),
+                                                       "text": string(180)}), 8),
+                       "checks": array(PLAN["properties"]["test_matrix"]["items"], 8)},
+                      ("turn", "steps", "criteria", "checks")),
+    ),
     "revise": (
-        "Reuse continuations or supply a focused proposal locally. Otherwise send steering, prior evidence, project hints and optional "
+        "Unchanged completed steps carry over. Use rerun for explicit resets. Reuse continuations or supply a focused proposal locally. Otherwise send steering, prior evidence, project hints and optional "
         "recalled notes via {client} CLI. Inherits the task tier unless specified. Configured models are "
         "focused ({focused}) and complex ({complex}). Reconcile workers first. Use only approved data.",
-        object_schema({**TASK, "revision": integer(1, 1000000), **PLAN_INPUT, "proposal": REVISION_PROPOSAL},
-                      ("tier", "memory_query", "hypothesis", "findings", "turn", "proposal")),
+        object_schema({**TASK, "revision": integer(1, 1000000), **PLAN_INPUT, "rerun": array(string(16), 4), "proposal": REVISION_PROPOSAL},
+                      ("tier", "memory_query", "hypothesis", "findings", "turn", "proposal", "rerun")),
     ),
     "usage": (
         "Show measured coordination and per-agent token counts, step coverage, tool calls, estimated skipped triage savings and remaining thread limits.",
         object_schema(TASK, ("task_id",)),
     ),
-    "status": ("Return the current plan, worker reports, and dependency-ready step IDs.", object_schema(TASK)),
+    "status": ("Return the current plan, worker reports, and dependency-ready step IDs. Optional revision is advisory.",
+               object_schema({**TASK, "revision": integer(1, 1000000)}, ("revision",))),
+    "integration": (
+        "Report host checks as running, passed, failed or not_run against a snapshot before final review.",
+        object_schema({**TASK, "revision": integer(1, 1000000),
+                       "tests": array({**TEST_RESULT, "properties": {**TEST_RESULT["properties"],
+                           "outcome": choice("running", "passed", "failed", "not_run")}}, 8, 1)})),
     "report": (
         "Report running with agent_name. Send the worker's runtime agent_model immediately or update running on receipt. "
         "Done requires a recorded or supplied agent_model. Never guess. List files actually changed in changed_paths. "
@@ -378,13 +394,17 @@ def paths_overlap(paths, owned):
 STEP_LIMITS = {"focused": 2, "complex": PLAN["properties"]["steps"]["maxItems"]}
 
 
-def apply_plan_rules(plan, tier):
-    limit = STEP_LIMITS[tier]
-    if len(plan["steps"]) > limit:
-        raise PlanSizeError(f"The {tier} plan has too many steps (maximum {limit})")
+def apply_plan_rules(plan, tier, *, existing=0):
+    if existing and len(plan["steps"]) > 32:
+        raise PlanSizeError("An extended plan supports at most 32 steps")
+    if not existing and len(plan["steps"]) > STEP_LIMITS[tier]:
+        raise PlanSizeError(f"The {tier} plan has too many steps (maximum {STEP_LIMITS[tier]})")
     earlier = {}
-    for step in plan["steps"]:
+    for index, step in enumerate(plan["steps"]):
         step_id = step["id"]
+        if index < existing:
+            earlier[step_id] = (step["mode"], step_paths(step))
+            continue
         if not re.fullmatch(r"[a-z][a-z0-9-]*", step_id) or step_id in earlier:
             raise ValueError("Step IDs must be unique lowercase slugs")
         dependencies = step["needs"] = list(step["needs"])
@@ -439,6 +459,9 @@ def handoff(store, task, args, parallel):
         "dependencies": {dep: clipped(task["reports"][dep]["evidence"], 240) for dep in step["needs"]},
         "notes": [{**note, "text": clipped(note["text"], 300)} for note in notes],
     }
+    criteria = [c for c in task["plan"].get("test_matrix", []) if c.get("step_id") == step_id]
+    if criteria:
+        packet["criteria"] = criteria
     evidence_query = args.get("evidence_query", "").strip()
     if evidence_query:
         packet["prior_evidence"] = store.prior_evidence(task, evidence_query)
@@ -453,6 +476,43 @@ def planner_context(task):
         for step, report in task["reports"].items()
     }
     return context
+
+
+def append_work(store, previous, args, agents, parallel):
+    plan = deepcopy(previous["plan"])
+    additions = deepcopy(args.get("steps", []))
+    checks = deepcopy(args.get("checks", []))
+    if not (additions or checks or args.get("criteria")):
+        raise ValueError("Supply steps, criteria or checks to append")
+    existing = len(plan["steps"])
+    plan["steps"].extend(additions)
+    apply_plan_rules(plan, previous["tier"], existing=existing)
+    for step in additions:
+        if step["role"] in agents:
+            step["agent"] = agents[step["role"]]
+        plan.setdefault("changes", {})[step["id"]] = "added"
+    steps = {s["id"] for s in plan["steps"]}
+    for criterion in args.get("criteria", []):
+        if criterion["step_id"] not in steps:
+            raise ValueError("Unknown step_id for acceptance criterion")
+        checks.append(dict(id=criterion["id"], step_id=criterion["step_id"], scenario=criterion["text"],
+                           expected=criterion["text"], finding="", required="yes"))
+    # The matrix is the sole source of truth for AC status and final verification.
+    matrix = plan.setdefault("test_matrix", [])
+    seen = {c["id"] for c in matrix}
+    sources = {f["id"] for f in plan.get("findings", [])}
+    for check in checks:
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", check["id"]) or check["id"] in seen:
+            raise ValueError("Appended checks and criteria need new unique lowercase slug IDs")
+        if check["finding"] and check["finding"] not in sources:
+            raise ValueError("Unknown finding for appended check")
+        seen.add(check["id"])
+        matrix.append(check)
+    if len(matrix) > 64:
+        raise ValueError("An extended plan supports at most 64 checks")
+    task = store.append_work(previous, plan, args.get("turn"))
+    return {"task_id": task["id"], "revision": task["revision"], "ready": ready_steps(task, parallel),
+            "added_steps": [s["id"] for s in additions], "unchecked": [c["id"] for c in checks]}
 
 
 def finish_plan(plan, previous, hypothesis, findings):
@@ -476,8 +536,12 @@ def finish_plan(plan, previous, hypothesis, findings):
         if check_id in checks and row["required"] == "yes" and checks[check_id]["required"] != "yes":
             raise ValueError("A required check must remain required or be explicitly retired")
         checks.setdefault(check_id, row)
-    if len(checks) > 8 or not any(row["required"] == "yes" for row in checks.values()):
-        raise ValueError("The matrix needs one to eight checks, including a required check")
+        if row.get("step_id") and any(s["id"] == row["step_id"] for s in plan["steps"]):
+            checks[check_id]["step_id"] = row["step_id"]
+    if len(checks) > max(8, len(old_checks)):
+        raise PlanSizeError(f"Merged matrix has {len(checks)} checks (maximum {max(8, len(old_checks))}). Reuse IDs or explicitly retire superseded rows.")
+    if not any(row["required"] == "yes" for row in checks.values()):
+        raise PlanSizeError("The matrix needs one to eight checks, including a required check")
     plan.update(hypothesis=hypothesis, findings=findings, test_matrix=list(checks.values()))
     return plan
 
@@ -590,6 +654,12 @@ def call_tool(store, config, client, name, args):
             result["model_request"] = ("Ask this worker for its runtime model ID now. Match task_id, revision and "
                                        "step_id, then report running again with agent_model. If unknown, report blocked with a reason.")
         if report["status"] == "done":
+            if step["agent_name"] not in ("Local Codex", "Local Claude"):
+                try:
+                    with store.db:
+                        store.collect_worker_usage(thread, client, task["id"])
+                except (OSError, sqlite3.Error, ValueError):
+                    pass  # Measurement failure must never turn a committed sign-off into a retry.
             start, end = store.db.execute(
                 """SELECT max(CASE WHEN detail='running' THEN created END),
                           max(CASE WHEN detail='done' THEN created END)
@@ -609,6 +679,12 @@ def call_tool(store, config, client, name, args):
         return status(previous, parallel)
     if previous and args["revision"] != previous["revision"]:
         raise ValueError("Stale revision. Fetch status before continuing.")
+    if name == "append":
+        return append_work(store, previous, args, agents, parallel)
+    if name == "integration":
+        current = store.record_integration(thread, client, previous["id"], previous["revision"], args["tests"])
+        return {"task_id": current["id"], "revision": current["revision"],
+                "checks": {key: row["outcome"] for key, row in current["tests"].items()}}
     if name == "handoff":
         return handoff(store, previous, args, parallel)
     if name == "review":
@@ -629,7 +705,7 @@ def plan_evidence(old_plan, args):
 
 def plain_continuation(request):
     return re.fullmatch(
-        r"(?:continue|keep going|go ahead|proceed|no changes|"
+        r"(?:(?:please )?(?:continue|keep going|carry on|go ahead|proceed|resume|finish up)|no changes|"
         r"(?:please )?(?:continue|proceed) with (?:the |this )?(?:(?:current|existing) )?plan)[.!]?",
         request.strip(), re.I,
     )
@@ -684,7 +760,7 @@ def plan_task(store, config, client, args, previous, project, agents):
             if step["role"] in agents:
                 step["agent"] = agents[step["role"]]
         if previous:
-            task = store.revise(previous, tier, plan, turn, model_call)
+            task = store.revise(previous, tier, plan, turn, model_call, args.get("rerun", ()))
         else:
             task = store.create_task(thread, client, tier, plan, turn, model_call)
         return status(task, parallel)
@@ -700,6 +776,8 @@ def plan_task(store, config, client, args, previous, project, agents):
             and not query.strip() and hypothesis == old_plan.get("hypothesis")
             and findings == old_plan.get("findings") and old_plan.get("test_matrix")
             and old_plan.get("requires_dispatch")):
+        if args.get("rerun"):
+            return status(store.revise(previous, tier, old_plan, turn, rerun=args["rerun"]), parallel)
         return status(store.reuse_plan(previous, turn), parallel)
     task_data = {
         "request": args["request"], "tier": tier,
@@ -744,6 +822,8 @@ def plan_task(store, config, client, args, previous, project, agents):
                         "done_when": "Return evidence for the goal or a concrete gap with a file reference.",
                     }]
                 plan = apply_plan_rules(response, tier)
+                # Validate the merged matrix inside the same bounded retry as path limits.
+                finish_plan(deepcopy(plan), previous, hypothesis, findings)
                 break
             except (StepPathError, PlanSizeError) as error:
                 settings = config[client][tier]
@@ -754,7 +834,7 @@ def plan_task(store, config, client, args, previous, project, agents):
                 if isinstance(error, PlanSizeError):
                     limit = STEP_LIMITS[tier]
                     instruction += (
-                        f"\nThe previous plan exceeded the {tier} limit. Return at most {limit} steps. "
+                        f"\nPrevious validation error: {error}. Return at most {limit} steps. "
                         "Combine related work or sequence dependent work. "
                         "Preserve all requirements and checks. Never widen write scope."
                     )
@@ -784,7 +864,7 @@ def clear_question(text):
     if re.search(r"\.\s|\b(?:then|also|plus|and|but|please|can you|could you)\b", text, re.I):
         return False
     return bool(re.match(
-        r"^(?:what (?:is|are|does|did|do|was|were)|how (?:do|does|did)|"
+        r"^(?:what (?:is|are|does|did|do|was|were|happened|changed|remains)|how (?:do|does|did|is|are|many|long)|"
         r"where (?:is|are|can I find)|why (?:is|are|do|does|did|was|were)|"
         r"has (?:the |this )?(?:build|pull request|pr|release|workflow)|"
         r"did you|have you|explain) +\S", text, re.I
@@ -795,7 +875,8 @@ def local_route(prompt):
     if plain_continuation(prompt) or re.fullmatch(
         r"(?:hi|hello|thanks|thank you|ok(?:ay)?|yes|no|"
         r"yes,? (?:please|do it|go ahead)|how about now|status(?: update)?|what['’]s the status|"
-        r"any updates?|fix (?:a|the) typo in [\w./-]+)[.!?]?", prompt, re.I
+        r"what changed|what happened|any updates?|any progress|progress update|how(?: is|['’]s) (?:it|this|that) going|"
+        r"what(?: is|['’]s) (?:left|next|remaining)|where are we(?: up to)?|fix (?:a|the) typo in [\w./-]+)[.!?]?", prompt, re.I
     ):
         return {"complexity": "direct", "hypothesis": ""}
 
@@ -818,7 +899,9 @@ def local_route(prompt):
     # A benchmark question can mean a single local command or a new investigation.
     if request and re.match(r"^benchmark\b", text, re.I):
         return None
-    if re.match(r"^(?:implement|refactor|benchmark|optimise|optimize|debug|audit)\s+\S", text, re.I):
+    if re.match(r"^(?:implement|refactor|benchmark|optimise|optimize|debug|audit|add tests for|"
+                r"write tests for|fix the regression in|(?:add|append) (?:a |an |another )?"
+                r"(?:step|plan check|acceptance criteri(?:on|a)|AC))\s+\S", text, re.I):
         if request and re.search(r"[\r\n]|[?!].+|\.\s", text):
             return None
         tier = "complex" if re.search(r"\b(?:cross-module|migration|codebase|security|architecture)\b", text, re.I) else "focused"
@@ -880,7 +963,9 @@ def hook_context(client, thread, turn, route, routing):
     if route == "budget":
         context += "Model limit reached or usage unknown. Reconcile active workers and continue locally without model calls."
         return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}
-    context += ("For changed requirements, reconcile workers and call task_delegation revise with the task ID, "
+    context += ("For additions to an existing plan, use task_delegation append with task ID, revision, turn and "
+                "only the new steps, criteria or checks. Keep workers running and relay new criteria to affected workers. "
+                "For changed requirements, reconcile workers and call task_delegation revise with the task ID, "
                 "revision and turn. Keep the plan for questions and status updates.")
     if route in {"focused", "complex", "unavailable"}:
         native = "Claude subagent" if client == "claude" else "Codex agent"
@@ -888,7 +973,7 @@ def hook_context(client, thread, turn, route, routing):
         hypothesis = routing["hypothesis"].strip() or "Unknown. Locate the relevant code path and identify the cheapest useful check."
         context += (
             f" Routing hypothesis (data): {json.dumps(hypothesis)}. "
-            "For delegated work you are the coordinator. Scout read-only once, then plan/revise with turn, "
+            "For delegated work you are the coordinator. When planning or revising, scout read-only once, then plan/revise with turn, "
             "hypothesis and sourced findings. For focused work with clear scope and checks, include proposal "
             "in plan/revise to skip a planner call, with coordinator_model when known. Otherwise omit proposal. "
             "Fetch handoff for each ready step. Use targeted approved memory_query or evidence_query when relevant. "
@@ -900,7 +985,9 @@ def hook_context(client, thread, turn, route, routing):
             "Never infer it from the planner. Report done only with a recorded or supplied agent_model, "
             "evidence, changed_paths, row IDs, snapshot and cumulative usage if known. "
             "If dispatch fails or neither source identifies the model, report blocked with reason and disclose any fallback. "
-            "Integrate and review. Verify only on complete. "
+            "Keep retained steps signed off. For a rerun use revise with rerun IDs. "
+            "For host verification call integration with running checks, then results "
+            "and their snapshot. Integrate and review. Verify only on complete. "
             "Use the plan step IDs as the single checklist. For local fallback, track each actual step "
             "with agent_name 'Local Codex' or 'Local Claude' and your own runtime agent_model, reporting running and then done "
             "or blocked. Never claim worker dispatch for local work. Without a visible card show the plan once, "
@@ -1024,6 +1111,17 @@ def dispatch(store, config, client, method, params):
         except (OSError, ValueError, KeyError, sqlite3.Error) as error:
             message = str(error) if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else "Model or local storage unavailable"
             if name in TOOLS:
+                if name in {"report", "handoff", "append", "integration", "review", "revise"} and task_id and thread:
+                    try:
+                        current = store.get_task(thread, client, task_id)
+                        _, base, project, _ = load_profiles(store, client, thread)
+                        effective, _ = effective_settings(config, client, base, project)
+                        ready = ready_steps(current, client_limits(effective, client).get("parallel", 4))
+                        running = [k for k, v in current["reports"].items() if v["status"] == "running"]
+                        message += (f" Current revision {current['revision']}. Ready: {ready}. Running: {running}. "
+                                    "Correct the rejected call before dispatching dependent steps.")
+                    except (ValueError, KeyError, OSError, sqlite3.Error):
+                        pass
                 record(task_id, False, message)
             return {"content": [{"type": "text", "text": message}], "isError": True}
         response = {}
@@ -1040,7 +1138,7 @@ def dispatch(store, config, client, method, params):
                         result["progress"] = {**summary, **{k: card[k] for k in ("started", "times", "review")}}
             except (sqlite3.Error, ValueError):
                 pass  # Display failures must never trigger a second planning call.
-        elif name in {"report", "review"}:
+        elif name in {"report", "review", "append", "integration"}:
             response["structuredContent"] = result
         text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         record(result.get("task_id", task_id), True, text, arguments.get("step_id"))

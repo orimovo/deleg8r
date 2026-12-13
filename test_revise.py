@@ -138,3 +138,73 @@ class RevisionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.revise(proposal=valid, **options)
             self.assertEqual(self.store.get_task(self.thread, "codex", self.task["id"]), self.task)
+
+    def test_append_during_work_and_after_review(self):
+        import progress
+        key = self.task["id"]
+        updates = progress.Updates()
+        def tool(name, **changes):
+            return call_tool(self.store, self.config, "codex", name,
+                             dict(thread=self.thread, task_id=key, revision=1, **changes))
+        self.dispatch()
+        before = updates.read(self.store.db, key)
+        with patch("delegate.ask", side_effect=AssertionError("No planner needed")):
+            result = tool("append", steps=[dict(self.step, id="more")],
+                          criteria=[dict(id="ac", step_id="fix", text="Fresh cache")],
+                          checks=[dict(self.row, id="smoke")])
+        self.assertEqual(result["ready"], [])
+        self.assertEqual(result["unchecked"], ["smoke", "ac"])
+        after = updates.read(self.store.db, key, since=before["cursor"])
+        self.assertEqual(after["kind"], "full")
+        self.assertEqual(after["reports"], before["reports"])
+        self.assertEqual(after["tests"], before["tests"])
+        self.assertEqual(after["steps"][-1]["needs"], ["fix"])
+        for invalid in [dict(steps=[self.step]), dict(criteria=[dict(id="x", step_id="bad", text="fail")]),
+                        dict(checks=[self.row]), dict(steps=[dict(self.step, id="bad", paths=[".."])]), {}]:
+            with self.assertRaises(ValueError):
+                tool("append", **invalid)
+            self.assertEqual(updates.read(self.store.db, key), after)
+        with self.assertRaisesRegex(ValueError, "Progress changed"):
+            self.store.append_work(self.task, self.task["plan"], None)
+        tool("report", step_id="fix", status="done", agent_model="worker-v2", evidence="fixed")
+        self.assertEqual(tool("status")["ready"], ["more"])
+        tool("report", step_id="more", status="running", agent_model="worker-v2", agent_name="another", evidence="")
+        tool("report", step_id="more", status="done", evidence="ready")
+        review = dict(snapshot="b", integration_evidence="all tested")
+        test = dict(snapshot="b", check_ids=["warm","cold","smoke","ac"], outcome="passed", evidence="ok")
+        self.assertEqual(tool("review", tests=[test], **review)["verdict"], "complete")
+        tool("append", criteria=[dict(id="extra", step_id="more", text="More checks")])
+        self.assertIsNone(updates.read(self.store.db, key)["review"])
+        self.assertEqual(tool("review", **review)["pending_checks"], {"extra": "missing"})
+        tool("integration", tests=[dict(test, check_ids=["extra"], outcome="running")])
+        self.assertEqual(updates.read(self.store.db, key)["state"], "integrating")
+        tool("integration", tests=[dict(test, check_ids=["extra"])])
+        self.assertEqual(updates.read(self.store.db, key)["state"], "awaiting review")
+        self.assertEqual(tool("review", **review)["verdict"], "complete")
+        self.assertEqual(tool("status")["revision"], 1)
+
+    def test_rerun_invalidates_dependents_and_preserves_independent_work(self):
+        key = self.task["id"]
+        plan = dict(self.task["plan"], steps=[self.step, dict(self.step, id="dep", needs=["fix"]),
+                                              dict(self.step, id="other")])
+        task = self.store.revise(self.task, "complex", plan)
+        for step in plan["steps"]:
+            for state in ("running", "done"):
+                task = self.store.report(self.thread, "codex", key, 2, step["id"], state, "ok",
+                                         agent_name="worker", agent_model="gpt-6")
+        with patch("delegate.ask", side_effect=AssertionError("Unexpected replan")):
+            updated = self.revise(revision=2, rerun=["fix"])
+        self.assertEqual(updated["ready"], ["fix"])
+        self.assertEqual(updated["plan"]["changes"], dict(fix="modified", dep="modified", other="retained"))
+        self.assertEqual(updated["reports"]["other"]["retained_from"], 2)
+        self.assertEqual(len(self.store.export_task(key)["history"]), 2)
+        self.assertEqual(self.store.usage_summary(self.thread, "codex", key)["step_tokens"]["reported"], 3)
+
+    def test_merged_matrix_retry_is_bounded(self):
+        self.config["codex"]["focused"] = {"seconds": 60}
+        plan = dict(goal="Update", steps=[self.step], retired_checks=[],
+                    test_matrix=[dict(self.row, id="new-"+str(i)) for i in range(7)])
+        with patch("delegate.ask", side_effect=[plan, dict(plan, test_matrix=[])]) as ask:
+            self.revise(request="Add checks")
+        self.assertIn("Merged matrix has 9", ask.call_args.args[3])
+        self.assertEqual(ask.call_count, 2)
