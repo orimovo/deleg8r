@@ -38,7 +38,12 @@ class PlanTests(unittest.TestCase):
 
     def test_lifecycle(self):
         with patch("store.time.time", return_value=12):
-            self.store.report("chat", "codex", self.key, 1, "sync", "running", "", agent_name="River")
+            response = self.rpc("tools/call", name="report", arguments=dict(
+                self.args, revision=1, step_id="sync", status="running", evidence="",
+                agent_name="River", agent_model="worker-v2"))
+            self.assertNotIn("isError", response)
+        self.assertIn("[ ] sync · running · River · worker-v2",
+                      json.loads(response["content"][0]["text"])["checklist"])
         self.assertEqual(self.view()["state"], "running")
         with patch("store.time.time", return_value=30):
             response = self.rpc("tools/call", name="report", arguments=dict(
@@ -46,21 +51,37 @@ class PlanTests(unittest.TestCase):
             self.assertNotIn("isError", response)
             self.assertEqual(json.loads(response["content"][0]["text"])["signoff"],
                              {"agent": "River", "seconds": 18})
+        self.assertIn("[x] sync · done · River · worker-v2 · 00:00:30 UTC · 18s",
+                      json.loads(response["content"][0]["text"])["checklist"])
         data = self.view()
         self.assertEqual(data["state"], "awaiting review")
         self.assertEqual(data["started"], 10)
         self.assertEqual(data["times"]["sync"], {"start": 12, "end": 30})
         self.assertEqual(data["reports"]["sync"]["agent_name"], "River")
+        self.assertEqual(data["reports"]["sync"]["agent_model"], "worker-v2")
         self.assertEqual(data["reports"]["sync"]["changed_paths"], ["a.py"])
         check = dict(check_ids=["check"], outcome="passed", evidence="tested", snapshot="v1")
-        self.rpc("tools/call", name="review", arguments=dict(
+        response = self.rpc("tools/call", name="review", arguments=dict(
             self.args, revision=1, snapshot="v1", integration_evidence="Verified", tests=[check]))
+        self.assertIn("1/1 · complete", json.loads(response["content"][0]["text"])["checklist"])
         self.assertEqual(self.view()["state"], "complete")
         task = self.store.record_integration("chat", "codex", self.key, 1, [dict(check, outcome="failed")])
         self.assertIsNone(self.view()["review"])
         self.store.revise(task, "focused", self.plan)
         self.assertEqual(self.view()["times"], {})
         self.assertEqual(self.view()["state"], "pending")
+
+    def test_fallback_even_if_card_host_cannot_render(self):
+        self.rpc("initialize", capabilities={"extensions": {"io.modelcontextprotocol/ui": {}}})
+        plan = dict(self.plan, steps=self.plan["steps"] + [dict(id="verify", needs=["sync"])])
+        task = self.store.create_task("chat", "codex", "focused", plan)
+        result = self.rpc("tools/call", name="report", arguments=dict(
+            thread="chat", task_id=task["id"], revision=1, step_id="sync",
+            status="blocked", evidence="Unavailable"))
+        payload = json.loads(result["content"][0]["text"])
+        self.assertIn("[ ] sync · blocked", payload["checklist"])
+        self.assertIn("[ ] verify · pending", payload["checklist"])
+        self.assertIn("updated checklist", payload["chat_update"])
 
     def test_card_and_text(self):
         self.rpc("initialize")

@@ -32,6 +32,8 @@ Otherwise return one short falsifiable hypothesis with a cheap check, or state w
 the scout should find out. Return only the structured classification."""
 
 PLANNER = """Plan the latest legitimate coding task with the smallest useful split.
+Keep separately trackable milestones as distinct steps with descriptive IDs, even for local work.
+Do not combine the whole task into one review step when multiple deliverables were requested.
 When supplied, use project_markers to target relevant checks and parallel as the host's
 concurrency limit. Avoid redundant workers. Assign at least one worker. The host coordinates, integrates and verifies. Use up to two steps for focused
 and up to four for complex. Dependencies must refer to earlier steps. Write steps own
@@ -118,12 +120,12 @@ TOOLS = {
     ),
     "status": ("Return the current plan, worker reports, and dependency-ready step IDs.", object_schema(TASK)),
     "report": (
-        "Report running with a native worker agent_name before done. List files actually changed in changed_paths. Include matrix results and optional cumulative worker token and tool counts as usage.",
+        "Report running with a native worker agent_name before done. Supply agent_model when known, never guess. List files actually changed in changed_paths. Include matrix results and optional cumulative worker token and tool counts as usage.",
         object_schema({**TASK, "revision": integer(1, 1000000), "step_id": string(16),
                        "status": choice("running", "done", "blocked"), "evidence": string(550, 0),
                        "changed_paths": array(string(240), 50),
-                       "tests": array(TEST_RESULT, 8), "agent_name": string(100), "usage": WORKER_USAGE},
-                      ("tests", "agent_name", "usage", "changed_paths")),
+                       "tests": array(TEST_RESULT, 8), "agent_name": string(100), "agent_model": string(120), "usage": WORKER_USAGE},
+                      ("tests", "agent_name", "agent_model", "usage", "changed_paths")),
     ),
     "review": (
         "Verify required checks locally. Complex review sends prior work, snapshot, integration evidence "
@@ -816,11 +818,14 @@ def hook_context(client, thread, turn, route, routing):
             "For delegated work you are the coordinator. Scout read-only once, then plan/revise with turn, "
             "hypothesis and sourced findings. Use handoff for ready steps with targeted approved memory_query "
             "or evidence_query for relevant prior steps. Spawn fresh native subagents without inherited chat, passing only their handoff "
-            "and relevant checks. Workers must not delegate. Report running with real agent_name immediately, "
+            "and relevant checks. Workers must not delegate. Report running with real agent_name and known agent_model immediately, "
             "then done with evidence, changed_paths, row IDs, snapshot and cumulative usage if known. If dispatch is unavailable, "
             "report blocked with reason and disclose the fallback. Integrate and review. Verify only on complete. "
-            "If inline cards are unavailable, show a compact plan checklist with the task ID, update it on "
-            "sign-off with agent names and elapsed times, and include the final verdict."
+            "Use the plan step IDs as the single checklist. For local fallback, track each actual step "
+            "with agent_name 'Local Codex' or 'Local Claude' as appropriate, reporting running and then done "
+            "or blocked. Never claim worker dispatch for local work. When cards are missing, timed out or "
+            "unconfirmed, show the full checklist in chat after planning and every status change, including "
+            "local work and final review. Update the existing list if possible, otherwise post it again."
         )
     else:
         context += " For unrelated direct work, proceed in the native agent."
@@ -850,6 +855,24 @@ def pre_tool_hook(store, client, event):
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_MESSAGE = 2 * 1024 * 1024
+
+
+def chat_checklist(card):
+    """Keep the text fallback aligned with the exact snapshot used by the card."""
+    lines = [f"Plan {card['id']} · r{card['revision']} · {card['done']}/{len(card['steps'])} · {card['state']}"]
+    for step in card["steps"]:
+        key = step["id"]
+        report = card["reports"].get(key, {})
+        state = report.get("status", "pending")
+        clock = card["times"].get(key, {})
+        details = [state, report.get("agent_name"), report.get("agent_model")]
+        if state == "done" and clock.get("end") is not None:
+            details.append(time.strftime("%H:%M:%S UTC", time.gmtime(clock["end"])))
+            if clock.get("start") is not None:
+                details.append(f"{max(0, round(clock['end'] - clock['start']))}s")
+        label = " · ".join(" ".join(value.split()) for value in details if value)
+        lines.append(f"- [{'x' if state == 'done' else ' '}] {key} · {label}")
+    return "\n".join(lines)
 
 
 def dispatch(store, config, client, method, params):
@@ -927,19 +950,23 @@ def dispatch(store, config, client, method, params):
             return {"content": [{"type": "text", "text": message}], "isError": True}
         response = {}
         signed = name == "report" and arguments.get("status") == "done"
-        if (name in {"plan", "revise", "status"} or signed) and result.get("task_id"):
+        link = result.get("task_id", task_id)
+        if name in {"plan", "revise", "status", "report", "review"} and link:
             try:
-                card = progress.snapshot(store.db, result["task_id"], (thread, client))
+                card = progress.snapshot(store.db, link, (thread, client))
+                result["checklist"] = chat_checklist(card)
+                result["chat_update"] = "If the live card is not confirmed visible, show this entire updated checklist now."
                 if signed:
                     step = arguments["step_id"]
                     clock = card["times"].get(step, {})
                     if card["revision"] == result["revision"] and clock.get("end") and clock.get("start"):
                         result["signoff"] = {"agent": card["reports"][step].get("agent_name"),
                                              "seconds": round(clock["end"] - clock["start"], 2)}
-                elif getattr(store, "inline_cards", False):
-                    response["_meta"] = {"plan": card}
-                else:
-                    result["progress"] = {k: card[k] for k in ("state", "started", "times", "review")}
+                if name in {"plan", "revise", "status"}:
+                    if getattr(store, "inline_cards", False):
+                        response["_meta"] = {"plan": card}
+                    else:
+                        result["progress"] = {k: card[k] for k in ("state", "started", "times", "review")}
             except (sqlite3.Error, ValueError):
                 pass  # A display failure must never trigger a second planning call.
         text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
