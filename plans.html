@@ -61,6 +61,7 @@ main{display:flex;flex-direction:column;gap:18px;padding:26px 32px}
 .goal{color:var(--muted);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .done,.passed,.complete{--tone:var(--good)}
 .running{--tone:var(--accent)}
+.step.running>.rail>.dot>svg,.step.running>.box>.head .pill>svg{transform-origin:center;animation:spin 1s linear infinite}
 .blocked,.failed,.needs_work{--tone:var(--bad)}
 .pending,.waiting{--tone:var(--muted)}
 .tone{color:var(--tone)}
@@ -95,7 +96,13 @@ main{display:flex;flex-direction:column;gap:18px;padding:26px 32px}
 .open>.fold{grid-template-rows:1fr;opacity:1;visibility:visible}
 .body{margin:0 14px;padding:10px 0 12px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:10px;overflow-wrap:anywhere}
 .body h3{font-size:12px;margin:0 0 3px;color:var(--muted);display:flex;gap:6px;align-items:center}
-.body h3 span+span{margin-left:auto;font-weight:500}
+.history{border-top:1px solid var(--line)}
+.history+.history{margin-top:-10px}
+.history>.head{display:flex;align-items:center;gap:7px;color:var(--ink);font-size:12px;padding:10px 2px}
+.history .count{padding:0 6px;background:var(--soft);border-radius:10px;font-variant-numeric:tabular-nums}
+.history .totals{margin-left:auto;text-align:right}
+.history>.fold>div{display:grid;gap:6px}
+.history>.fold>div>:last-child{margin-bottom:12px}
 .bar{display:grid;grid-template-columns:110px minmax(0,1fr) 32px;gap:10px;align-items:center;font-size:12px}
 .bar span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
 .bar i{display:block;height:8px;border-radius:4px;background:var(--line)}
@@ -114,16 +121,17 @@ main{display:flex;flex-direction:column;gap:18px;padding:26px 32px}
 .item>.head{display:flex;align-items:center;gap:12px}
 .item>.head .text{flex:1;min-width:0;display:flex;flex-direction:column}
 .picked>.head{background:color-mix(in srgb,var(--accent) 15%,transparent);box-shadow:inset 0 0 0 2px var(--accent)}
-.wide .chevron{transform:rotate(-90deg)}
+.wide main .chevron{transform:rotate(-90deg)}
 .wide .picked .chevron{color:var(--accent)}
 #detail{display:none;border-left:1px solid var(--line);padding:26px;flex-direction:column;gap:12px;overflow:auto;overflow-wrap:anywhere}
 #detail .body{margin:0;padding:12px 0 0}
 #layout.wide{grid-template-columns:280px minmax(0,1fr) 400px}
 #layout.wide #detail{display:flex}
-#loading{padding:16px;max-width:940px;margin:auto}
-#loading i{display:block;height:12px;margin:10px 0;border-radius:6px;background:linear-gradient(100deg,var(--soft) 30%,var(--line),var(--soft) 70%) 100% 0/250% 100%;animation:shimmer 1.6s infinite}
-#loading i:first-child{width:64%}
-#loading i:last-child{width:80%}
+#loading{display:flex;align-items:center;gap:14px;padding:22px 16px;max-width:940px;margin:auto}
+#loading b,#loading small{display:block}
+#loading b{font-size:16px}
+#loading i{flex:none;width:30px;height:30px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin .85s linear infinite}
+#loading.leaving{position:absolute;left:0;right:0;pointer-events:none}
 [data-mode=card] body{background:var(--surface);font-size:13px}
 [data-mode=card] header{padding:6px 14px;gap:6px;border:0}
 [data-mode=card] header :is(.logo,.sub){display:none}
@@ -137,7 +145,7 @@ main{display:flex;flex-direction:column;gap:18px;padding:26px 32px}
 [data-mode=card] .box{margin-bottom:8px}
 .changed>.box{animation:pickup .65s ease-out}
 @keyframes pickup{30%{transform:translateY(-3px);box-shadow:0 4px 14px var(--soft)}}
-@keyframes shimmer{to{background-position:-60% 0}}
+@keyframes spin{to{transform:rotate(1turn)}}
 @media(max-width:740px){
 #layout{display:block}
 aside{padding:12px 16px}
@@ -148,7 +156,7 @@ main{padding:16px}
 @media(prefers-reduced-motion:reduce){*,:before{animation:none!important;transition:none!important}}
 </style>
 <header data-mode="web"><span class="logo">8</span><strong>deleg8r</strong><span class="sub">/ Plans</span><span role="status" id="feed">Connecting…</span></header>
-<div id="loading" aria-label="Loading plan" role="status"><i></i><i></i><i></i></div>
+<div id="loading" role="status"><i aria-hidden="true"></i><div><b>Loading plan…</b><small></small></div></div>
 <form hidden><h2>Access token</h2><input aria-label="Access token" type="password" autocomplete="off" required><button>Open dashboard</button></form>
 <div id="layout" hidden>
 <aside><div class="label" id="count">Plans</div><input type="search" placeholder="Find a goal or task ID" aria-label="Search plans"><nav></nav></aside>
@@ -162,7 +170,8 @@ const $ = selector => document.querySelector(selector);
 const card = !!$('header[data-mode=card]');
 if (card) document.documentElement.dataset.mode = 'card';
 const main = $('main'), layout = $('#layout'), feed = $('#feed');
-let token = '', plans = [], selected = location.hash.slice(1), previous = '', paused = false;
+let token = '', plans = [], selected = location.hash.slice(1), paused = false;
+let catalogTag, resync = false, loadingSince;
 function element(parent, tag, text, cls='') {
   const node = document.createElement(tag);
   node.className = cls;
@@ -181,8 +190,24 @@ function duration(start, end) {
 setInterval(() => document.querySelectorAll('[data-start]').forEach(n => {
   n.textContent = duration(Number(n.dataset.start), null);
 }),1000);
+function planning(input) {
+  if (lastTask || $('#loading').hidden || !input?.request) return;
+  loadingSince ??= performance.now();
+  $('#loading b').textContent = input.task_id ? 'Revising plan…' : 'Creating plan…';
+  $('#loading small').textContent = input.proposal ? 'Checking assignments and dependencies' : 'Organising steps and verification checks';
+  feed.textContent = 'Planning';
+}
 function status(message, error=false) {
-  $('#loading').hidden = true;
+  const loader = $('#loading');
+  if (!loader.hidden && !loader.classList.contains('leaving')) {
+    if (!error && performance.now()-loadingSince > 120 &&
+        !matchMedia('(prefers-reduced-motion: reduce)').matches && loader.animate) {
+      loader.classList.add('leaving');
+      const hide = () => loader.hidden = true;
+      loader.animate([{opacity:1},{opacity:0}],120).finished.then(hide,hide);
+      layout.animate([{opacity:0},{opacity:1}],{duration:160, delay:60, fill:'backwards'});
+    } else loader.hidden = true;
+  }
   feed.textContent = message;
   feed.classList.toggle('off',error);
 }
@@ -250,31 +275,47 @@ function stepDetails(parent, task, step) {
     const files = element(block(body,'Changed files'),'div',null,'meta');
     for (const path of report.changed_paths) element(files,'code',path);
   }
-  const usage = report.usage, tools = [...(usage?.tools || [])].sort((a,b)=>b.calls-a.calls);
-  const calls = block(body), head = element(calls,'h3');
-  icon(head,'tool');
-  element(head,'span',usage ? 'Tool calls · '+tools.reduce((n,t)=>n+t.calls,0) : 'Tool calls');
-  if (usage) element(head,'span',tokens(usage.input_tokens)+' in · '+tokens(usage.output_tokens)+' out');
-  const most = Math.max(1,...tools.map(t=>t.calls));
-  for (const tool of tools) {
-    const row = element(calls,'div',null,'bar');
-    element(row,'span',tool.name).title = tool.name;
-    element(element(row,'i'),'i').style.width = 100*tool.calls/most+'%';
-    element(row,'span',tool.calls);
-  }
-  if (!tools.length) element(calls,'small',usage ? 'No tool calls reported' : status==='pending' ? 'None yet. This step has not started.' : 'Not reported');
+  const usage = report.usage, tools = usage?.tools;
+  const counts = [];
+  if (usage?.input_tokens!=null) counts.push(tokens(usage.input_tokens)+' in');
+  if (usage?.output_tokens!=null) counts.push(tokens(usage.output_tokens)+' out');
+  const total = tools?.reduce((n,t)=>n+t.calls,0);
+  historySection(body,'tools/'+step.id,'tool','Tool calls',total,counts.join(' · '),calls=>{
+    if (!tools?.length) {
+      element(calls,'small',tools ? 'No tool calls' : status==='pending' ? 'This step has not started.' : 'Tool counts not reported');
+      return;
+    }
+    const ordered = [...tools].sort((a,b)=>b.calls-a.calls);
+    const most = Math.max(1,ordered[0].calls);
+    for (const tool of ordered) {
+      const row = element(calls,'div',null,'bar');
+      element(row,'span',tool.name).title = tool.name;
+      element(element(row,'i'),'i').style.width = 100*tool.calls/most+'%';
+      element(row,'span',tool.calls);
+    }
+  });
   const events = task.events?.[step.id] || [];
-  if (events.length) {
-    const log = block(body), title = element(log,'h3');
-    icon(title,'pulse');
-    element(title,'span','Activity');
+  historySection(body,'activity/'+step.id,'pulse','Activity',events.length,'',log=>{
+    if (!events.length) element(log,'small','No activity recorded yet');
     for (const event of events) {
       const row = element(log,'div',null,'event '+event.status);
       element(row,'i');
       element(row,'span',[WORDS[event.status]||event.status,event.agent].filter(Boolean).join(' · '));
       element(row,'small',clockTime(event.at)).title = stamp(event.at);
     }
-  }
+  });
+}
+function historySection(parent,key,symbol,title,count,summary,build) {
+  const section = element(parent,'section',null,'history');
+  const head = element(section,'button',null,'head');
+  head.type = 'button';
+  head.dataset.key = key;
+  icon(head,symbol);
+  element(head,'b',title);
+  if (count!=null) element(head,'span',count,'count');
+  element(head,'small',summary,'totals');
+  icon(element(head,'span',null,'chevron'),'chevron',16);
+  inlineFold(section,head,key,build);
 }
 function checkDetails(parent, task, check) {
   const result = task.tests[check.id], body = element(parent,'div',null,'body');
@@ -286,10 +327,11 @@ function checkDetails(parent, task, check) {
 function who(parent, task, step) {
   const report = task.reports[step.id] || {}, clock = task.times[step.id] || {};
   const row = element(parent,'span',null,'chips');
-  if (!report.agent_name) return report.status ? chip(row,'unknown','Agent not reported','warn') : null;
-  if (isMainSession(report.agent_name)) chip(row,'main','Main session');
+  if (!report.status) return;
+  if (!report.agent_name) chip(row,'unknown','Agent not reported','warn');
+  else if (isMainSession(report.agent_name)) chip(row,'main','Main session');
   else chip(row,'sub','Sub-agent '+report.agent_name.split('/').filter(Boolean).pop(),'sub-agent');
-  row.lastChild.title = report.agent_name;
+  if (report.agent_name) row.lastChild.title = report.agent_name;
   if (report.agent_model) chip(row,'model',report.agent_model);
   else chip(row,'unknown','Model not reported','warn');
   if (report.status==='done' && clock.end!=null) chip(row,'passed','Signed '+clockTime(clock.end),'signed');
@@ -320,8 +362,16 @@ function toggle(box, button, key, details) {
     };
     return;
   }
-  details(element(element(box,'div',null,'fold'),'div'));
+  inlineFold(box,button,key,details);
+}
+// Build tool histories and evidence only for expanded rows.
+function inlineFold(box,button,key,details) {
+  let built = false;
   const set = value => {
+    if (value && !built) {
+      details(element(element(box,'div',null,'fold'),'div'));
+      built = true;
+    }
     box.classList.toggle('open',value);
     button.setAttribute('aria-expanded',String(value));
   };
@@ -465,17 +515,15 @@ function checks(task) {
     toggle(item,button,'check/'+check.id,parent=>checkDetails(parent,task,check));
   }
 }
-function draw(task) {
+function draw(task, force=false) {
   layout.hidden = false;
   status('● Live');
-  const key = JSON.stringify(task)+wide();
-  if (previous === key) return;
+  if (!force && (task===lastTask || (task?.cursor && task.cursor===lastTask?.cursor))) return;
   const same = task && lastTask && task.id===lastTask.id && task.revision===lastTask.revision;
   const before = same ? lastTask : null;
   const focus = document.activeElement?.closest('[data-key]')?.dataset.key;
   if (!same) { opened = new Set(); picked = null; }
   lastTask = task;
-  previous = key;
   main.replaceChildren();
   $('#detail').replaceChildren();
   layout.classList.toggle('wide',wide() && !!task);
@@ -497,6 +545,10 @@ function draw(task) {
   icon(need,info.alert?'blocked':'passed');
   element(need,'span',info.need);
   if (!card) element(meta,'small',[task.client,task.tier,'revision '+task.revision].join(' · '));
+  if (task.planner) {
+    const source = task.planner.source==='coordinator' ? 'Coordinator' : 'Planner';
+    element(meta,'small',source+' · '+(task.planner.model || 'Model not reported'));
+  }
   if (!info.finished) {
     const time = element(meta,'small',duration(task.started,null));
     if (task.started!=null) time.dataset.start = task.started;
@@ -527,7 +579,7 @@ function draw(task) {
     });
   }
   element(main,'small','Task '+task.id+' · started '+stamp(task.started));
-  if (focus) Array.from(main.querySelectorAll('button[data-key]')).find(n=>n.dataset.key===focus)?.focus({preventScroll:true});
+  if (focus) Array.from(layout.querySelectorAll('button[data-key]')).find(n=>n.dataset.key===focus)?.focus({preventScroll:true});
 }
 function list() {
   const query = $('aside input').value.trim().toLowerCase();
@@ -544,8 +596,82 @@ function list() {
   }
   if (!nav.children.length) element(nav,'p',plans.length?'No matching plans':'No plans yet');
 }
-async function get(path) {
-  const response = await fetch(path,{headers:token?{Authorization:'Bearer '+token}:{}});
+// v1 cursors identify a task, revision, generation and independent review.
+// Never apply an update to a different base. A failed merge requests a full read.
+function mergeProgress(current, data, id) {
+  const invalid = () => { throw Error('Invalid progress update') };
+  const record = obj => obj && typeof obj==='object' && !Array.isArray(obj);
+  if (!record(data)) invalid();
+  const version = value => {
+    const parts = value?.split(':');
+    if (parts?.length!==5 || parts[0]!=='v1' || parts[1]!==id ||
+        !parts.slice(2).every(n=>/^\d+$/.test(n) && Number.isSafeInteger(+n))) invalid();
+    return parts.slice(2).map(Number);
+  };
+  const [revision, generation, reviewId] = version(data.cursor);
+  if (current?.id===id && current.cursor) {
+    const [r,g,v] = version(current.cursor);
+    if (revision<r || generation<g || (revision===r && reviewId<v)) invalid();
+    if (data.kind==='unchanged' && data.cursor===current.cursor) return current;
+  }
+  let next;
+  if (data.kind==='full' && data.id===id && data.revision===revision) {
+    next = data;
+  } else if (data.kind==='delta' && data.base===current?.cursor && current?.id===id &&
+             current.revision===revision && data.cursor!==current.cursor) {
+    const maps = ['reports','times','events','tests'];
+    const fields = ['kind','base','cursor','state','done','review', ...maps];
+    if (Object.keys(data).some(key=>!fields.includes(key))) invalid();
+    next = {...current, cursor:data.cursor, state:data.state, done:data.done};
+    if ('review' in data) next.review = data.review;
+    for (const field of maps) if (field in data) {
+      if (!record(data[field])) invalid();
+      next[field] = {...current[field], ...data[field]};
+    }
+  } else invalid();
+  if (!Array.isArray(next.steps) || !Array.isArray(next.checks) ||
+      !['reports','times','events','tests'].every(k=>record(next[k]))) invalid();
+  const steps = new Set(next.steps.map(s=>s.id)), checks = new Set(next.checks.map(c=>c.id));
+  if (steps.size!==next.steps.length || checks.size!==next.checks.length ||
+      [...steps,...checks].some(key=>typeof key!=='string' || !key)) invalid();
+  for (const k of ['reports','times','events']) if (Object.keys(next[k]).some(key=>!steps.has(key))) invalid();
+  const statuses = Object.values(next.reports).map(report=>report.status);
+  if (statuses.some(s=>!['running','blocked','done'].includes(s)) ||
+      next.done!==statuses.filter(s=>s==='done').length ||
+      Object.entries(next.tests).some(([key,t])=>!checks.has(key) || !['passed','failed','not_run'].includes(t.outcome)) ||
+      Object.values(next.events).some(events=>!Array.isArray(events)) ||
+      Object.values(next.times).some(t=>!record(t))) invalid();
+  const verdict = next.review?.result?.verdict;
+  if (next.review!==null && (!['complete','needs_work','blocked'].includes(verdict) ||
+      !Number.isFinite(next.review.created) || typeof next.review.snapshot!=='string')) invalid();
+  const state = verdict || (statuses.includes('blocked') ? 'blocked' : statuses.includes('running') ? 'running' :
+      next.done===steps.size ? 'awaiting review' : 'pending');
+  if (next.state!==state) invalid();
+  return next;
+}
+function accept(data, id) {
+  try {
+    const task = mergeProgress(lastTask, data, id);
+    resync = false;
+    if (task!==lastTask || layout.hidden) draw(task);
+    else if (feed.classList.contains('off')) status('● Live');
+  } catch {
+    resync = true;
+    status('Refreshing plan…',true);
+  }
+}
+function since(id) {
+  return !resync && lastTask && lastTask.id===id ? lastTask.cursor : undefined;
+}
+function delay() {
+  if (resync) return 1000;
+  if (lastTask?.state==='complete') return card ? 15000 : 3000;
+  return ['pending','running','awaiting review'].includes(lastTask?.state) ? 1000 : 2500;
+}
+async function get(path, tag) {
+  const headers = token ? {Authorization:'Bearer '+token} : {};
+  if (tag) headers['If-None-Match'] = tag;
+  const response = await fetch(path,{headers});
   if (response.status===401) {
     paused = true;
     $('form').hidden = false;
@@ -553,34 +679,44 @@ async function get(path) {
     status(token?'Invalid token':'Token required',!!token);
     $('form input').focus();
   }
+  if (tag && response.status===304) return null;
   if (!response.ok) throw Error();
-  return response.json();
+  return {data:await response.json(), tag:response.headers.get('ETag')};
 }
 let epoch = 0, timer;
 async function refresh() {
   const run = ++epoch;
   clearTimeout(timer);
+  if (paused || document.hidden) return;
   try {
-    const data = await get('/plans');
+    const catalog = await get('/plans',catalogTag);
     if (run!==epoch) return;
-    const id = location.hash.slice(1) || data[0]?.id;
-    if (id!==selected || JSON.stringify(data)!==JSON.stringify(plans) || !previous) {
+    if (catalog) {
+      plans = catalog.data;
+      catalogTag = catalog.tag;
+    }
+    const id = location.hash.slice(1) || plans[0]?.id;
+    if (id!==selected || catalog) {
       selected = id;
-      plans = data;
       list();
     }
-    const task = id ? await get('/task?id='+encodeURIComponent(id)) : null;
+    const cursor = since(id);
+    const task = id ? await get('/task?id='+encodeURIComponent(id)+(cursor?'&since='+encodeURIComponent(cursor):'')) : null;
     if (run===epoch) {
       $('form').hidden = true;
-      draw(task);
+      if (task) accept(task.data,id);
+      else draw(null);
     }
   } catch {
-    if (!paused && run===epoch) status('Unavailable · retrying',true);
+    if (!paused && run===epoch) {
+      resync = true;
+      status('Unavailable · retrying',true);
+    }
   }
-  if (!paused && run===epoch) timer = setTimeout(refresh,2500);
+  if (!paused && run===epoch) timer = setTimeout(refresh,delay());
 }
 function connectCard() {
-  let seq=0, args, pending, hostOrigin='*';
+  let seq=0, args, pending, hostOrigin='*', closed=false;
   const asked = new Map();
   let observer;
   function theme(context) {
@@ -600,13 +736,15 @@ function connectCard() {
   }
   function poll() {
     if (!args?.task_id || !args.thread || pending || document.hidden) return;
+    clearTimeout(timer);
     pending = ++seq;
-    send('tools/call',{name:'plan_progress',arguments:args},pending);
+    const cursor = since(args.task_id);
+    send('tools/call',{name:'plan_progress',arguments:cursor?{...args,since:cursor}:args},pending);
     timer = setTimeout(()=>{pending=null; status('Refresh delayed',true); poll()},10000);
   }
   addEventListener('message',event=>{
     const msg=event.data;
-    if (event.source!==parent || msg?.jsonrpc!=='2.0' || (hostOrigin!=='*' && event.origin!==hostOrigin)) return;
+    if (closed || event.source!==parent || msg?.jsonrpc!=='2.0' || (hostOrigin!=='*' && event.origin!==hostOrigin)) return;
     if (msg.id===1 && msg.result) {
       if (event.origin!=='null') hostOrigin=event.origin;
       send('ui/notifications/initialized',{});
@@ -625,20 +763,32 @@ function connectCard() {
     } else if (msg.method==='ui/notifications/host-context-changed') {
       theme(msg.params);
     } else if (msg.method==='ui/resource-teardown') {
+      closed=true;
       clearTimeout(timer);
       observer?.disconnect();
       args=null;
       pending=null;
       parent.postMessage({jsonrpc:'2.0',id:msg.id,result:{}},hostOrigin);
+    } else if (msg.method==='ui/notifications/tool-cancelled') {
+      clearTimeout(timer);
+      args=null;
+      pending=null;
+      status('Planning cancelled',true);
+    } else if (msg.method==='ui/notifications/tool-input-partial') {
+      planning(msg.params.arguments);
     } else if (msg.method==='ui/notifications/tool-input') {
       // Hosts may deliver the input and the result in either order.
-      args = {...args, thread:msg.params.arguments.thread};
+      planning(msg.params.arguments);
+      args = {...args, thread:msg.params.arguments?.thread};
       poll();
     } else if (msg.method==='ui/notifications/tool-result') {
       const task = msg.params._meta?.plan;
-      if (!task) return status('Plan unavailable',true);
+      if (!task || msg.params.isError) return status('Plan unavailable · check the tool result',true);
+      clearTimeout(timer);
+      pending=null;
       args = {...args, task_id:task.id};
-      draw(task);
+      if (task.cursor) accept(task,task.id);
+      else draw(task); // Older snapshots have no cursor.
       poll();
     } else if (asked.has(msg.id)) {
       if (msg.error || msg.result?.isError) asked.get(msg.id)();
@@ -646,9 +796,12 @@ function connectCard() {
     } else if (pending && msg.id===pending) {
       pending=null;
       clearTimeout(timer);
-      if (msg.result?.structuredContent) draw(msg.result.structuredContent);
-      else status('Refresh unavailable',true);
-      timer=setTimeout(poll,3000);
+      if (msg.result?.structuredContent) accept(msg.result.structuredContent,args.task_id);
+      else {
+        resync=true;
+        status('Refresh unavailable',true);
+      }
+      timer=setTimeout(poll,delay());
     }
   });
   document.addEventListener('visibilitychange',()=>{if (args?.task_id && !document.hidden) poll()});
@@ -665,7 +818,8 @@ else {
   };
   $('aside input').oninput = list;
   addEventListener('hashchange',refresh);
-  matchMedia('(min-width:1100px)').addEventListener('change',refresh);
+  document.addEventListener('visibilitychange',refresh);
+  matchMedia('(min-width:1100px)').addEventListener('change',()=>{if (lastTask) draw(lastTask,true)});
   refresh();
 }
 </script>

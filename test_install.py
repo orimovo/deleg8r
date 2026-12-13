@@ -624,7 +624,15 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(report, {"status": "running", "evidence": "In progress", "agent_name": "qa",
                                       "usage": counts})
             self.assertEqual(store.usage_summary(chat, client, key)["by_agent"]["qa"]["known_tokens"], 12)
+            runtime = json.loads(event)
+            if client == "claude":
+                runtime["modelUsage"] = {"sonnet-example": {}}
+                expected = "sonnet-example"
+            else:
+                runtime["model"] = expected = "codex-example"
+            self.run_command(*command, *flags, input=json.dumps(runtime))
             store.report(chat, client, key, 1, "a", "done", "Finished")
+            self.assertEqual(store.get_task(chat, client, key)["reports"]["a"]["agent_model"], expected)
             rejected(*flags)
 
     def test_transcript_privacy_and_measurements(self):

@@ -860,7 +860,8 @@ class Store:
                 "UPDATE tasks SET reports=?,generation=generation+1 WHERE id=?",
                 (json.dumps(reports), task_id),
             )
-            self.save_tests(task_id, merged)
+            if task["tests"] != merged:
+                self.save_tests(task_id, merged)
             if usage is not None:
                 self.db.execute(
                     """INSERT OR REPLACE INTO worker_usage VALUES (?,?,?,?,?)""",
@@ -869,4 +870,6 @@ class Store:
             if (status, agent_name) != (previous.get("status"), previous.get("agent_name")):
                 self.record_activity("step", client, status, task_id=task_id, revision=revision,
                                      step_id=step_id, agent_name=agent_name)
-        return self.get_task(thread, client, task_id)
+            task["tests"] = merged
+            task["generation"] += 1
+        return task

@@ -98,3 +98,43 @@ class RevisionTests(unittest.TestCase):
             revised = self.revise(request="Fix reload as well")
         self.assertEqual(revised["plan"]["test_matrix"], self.task["plan"]["test_matrix"])
         self.assertEqual(PLAN["properties"]["test_matrix"]["minItems"], 1)
+
+    def test_coordinator_proposal_uses_dispatch_and_verification_without_cli(self):
+        args = dict(thread=self.thread, turn="next", tier="focused", request="Fix cache",
+                    hypothesis="Bad key", findings=[dict(source="cache.py", observation="Wrong key")],
+                    proposal=dict(goal="Fresh cache", coordinator_model="native-example",
+                                  steps=[self.step, dict(self.step, id="second")],
+                                  test_matrix=[self.row]))
+        self.gate()
+        with patch("delegate.ask", side_effect=AssertionError("unexpected planner")):
+            task = call_tool(self.store, self.config, "codex", "plan", args)
+            self.assertEqual(task["ready"], ["fix"])
+            self.assertTrue(self.store.edit_requires_plan(self.thread, "next"))
+            self.assertEqual(task["plan"]["planner"], {"source": "coordinator", "model": "native-example"})
+            self.assertEqual(task["plan"]["steps"][1]["needs"], ["fix"])
+            self.assertNotIn("role", self.step)
+            self.assertNotIn("requires_dispatch", args["proposal"])
+            review = call_tool(self.store, self.config, "codex", "review",
+                               dict(thread=self.thread, task_id=task["task_id"], revision=1, snapshot="s",
+                                    integration_evidence="Unchecked"))
+            self.assertEqual(review["pending_checks"], {"warm": "missing"})
+            self.assertEqual(review["unfinished_steps"], ["fix","second"])
+            updated = self.revise(proposal=dict(goal="Revised", steps=[self.step], test_matrix=[]))
+            self.assertEqual(updated["revision"], 2)
+            self.assertEqual(updated["plan"]["planner"], {"source": "coordinator"})
+            self.assertEqual(updated["plan"]["test_matrix"], self.task["plan"]["test_matrix"])
+            self.assertEqual(self.store.db.execute("SELECT count(*) FROM model_usage").fetchone()[0], 0)
+
+    def test_invalid_proposals_fail_closed_without_replanning(self):
+        valid = dict(goal="Revised", steps=[self.step], test_matrix=[self.row])
+        with patch("delegate.ask", side_effect=AssertionError("unexpected planner")):
+            for invalid in [dict(steps=[]), dict(steps=[self.step]*3), dict(steps=[dict(self.step, paths=["../x"])]),
+                            dict(steps=[dict(self.step, needs=["unknown"])]), dict(extra=True),
+                            dict(test_matrix=[dict(self.row, finding="bad")]),
+                            dict(test_matrix=[dict(self.row, required="no")]), dict(retired_checks=["unknown"])]:
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    self.revise(proposal={**valid, **invalid})
+            for options in [dict(tier="complex"), dict(memory_query="trust"), dict(revision=2)]:
+                with self.assertRaises(ValueError):
+                    self.revise(proposal=valid, **options)
+            self.assertEqual(self.store.get_task(self.thread, "codex", self.task["id"]), self.task)

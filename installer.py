@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 from delegate import TOOLS, TRIAGE, WORKER_USAGE, hook_configuration, project_root, thread_key
-from models import ROUTE, ask, model_settings, validate, worker_tokens
+from models import ROUTE, ask, model_settings, validate, worker_measurement, worker_tokens
 from store import Store
 
 try:
@@ -1613,7 +1613,7 @@ def main():
                 return
             if not all(fields):
                 parser.error("Recording usage requires --chat, --task, --revision, --step and --agent-name")
-            counts = worker_tokens(args.client, sys.stdin)
+            counts, worker_model = worker_measurement(args.client, sys.stdin)
             validate(counts, WORKER_USAGE, "usage")
         database = args.db.expanduser() if args.db else root / "state.sqlite3"
         if not database.is_file():
@@ -1634,7 +1634,8 @@ def main():
             args.client, args.chat = resolve_chat(store, args.chat, args.client)
             if args.action == "measure":
                 store.report(args.chat, args.client, args.task, args.revision, args.step,
-                             status="running", evidence="", agent_name=args.agent_name, usage=counts, usage_only=True)
+                             status="running", evidence="", agent_name=args.agent_name, agent_model=worker_model,
+                             usage=counts, usage_only=True)
                 print(json.dumps(counts))
                 return
             if args.action == "chat":

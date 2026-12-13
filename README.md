@@ -51,11 +51,29 @@ deleg8r web --no-open --db /path/to/state.sqlite3
 
 The server listens on 127.0.0.1 only. By default anyone with local access can read all plans in the selected database. Use `--token` to require token entry before loading any plan data. The browser holds the token in memory until reload. Command-line arguments can appear in shell history and local process listings. Use a dedicated token.
 
-In hosts that advertise [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview), `plan`, `revise` and `status` provide a live card in the conversation. Reopen it by asking for the task's status. The card reads that task through MCP even when the browser server is off. The host controls rendering, visibility and pinning. Text-only hosts receive structured progress and the hook asks the coordinator to post a checklist.
+In hosts that advertise [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview), `plan`, `revise` and `status` provide a live card in the conversation. Reopen it by asking for the task's status. The card reads that task through MCP even when the browser server is off. The host controls rendering, visibility and pinning.
 
-The card and dashboard show the running or blocked step in detail, with finished steps folded to one line. Open a step for its brief, result, tool calls and activity; wide dashboard windows show these in a side panel. A blocked plan offers **Retry step** and **Revise plan**. They post the request into the chat when the host supports it, and otherwise give you the text to copy.
+When the host opens the card during planning, it shows **Creating plan…** or **Revising plan…** until the result arrives. The spinner fades into the plan. Fast results, late opens and reduced motion skip the transition. Clients that request [MCP progress](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/progress) also get a start notification. Restart the MCP process after upgrading to enable resource reads during a planner call. Hot reload keeps the existing stdio loop.
+
+The hook asks text-only hosts to show the plan once, then the changed steps, blockers and review outcome. Ask for status for the full checklist. Plans and reports use JSON throughout. The coordinator chooses how to display it in chat.
+
+Open a step to see its brief and result. Wide dashboard windows show these in a side panel. **Tool calls** and **Activity** start collapsed and show counts when available. Open either header to see its details. Each section keeps its state through refreshes of the same plan revision. A blocked plan offers **Retry step** and **Revise plan**. They post the request into the chat when the host supports it, and otherwise give you the text to copy.
 
 Both views show the current revision, dependencies, acceptance criteria, reported agent, evidence, verification results and review snapshot. Include `changed_paths` in a step report to list up to 50 files actually changed. Assignments are shown separately. Times come from recorded events. Step duration starts at the latest running event and stops at sign-off or blockage. Revision time runs until a complete review. A checked step alone does not complete the plan.
+
+### Progress API
+
+The `plan`, `revise` and `status` results include a checklist keyed by step ID in `structuredContent` for card hosts or `progress` in the JSON text fallback. Read the initial card from `_meta.plan`. The `report` result contains the affected `step`, counts, ready IDs and any sign-off. It replaces the old Markdown checklist and `chat_update` fields. A review returns its verdict and any pending checks or unfinished steps.
+
+Call the app-only `plan_progress` with `thread`, `task_id` and optionally `since` set to the last cursor. The browser uses `/task?id=…&since=…`. Both use the same v1 response kinds.
+
+| Kind | Client action |
+|---|---|
+| `full` | Replace the view and save the cursor. This is also the recovery path for a new revision or an expired base. |
+| `unchanged` | Keep the current view. The server checked the owner, task generation and latest review without decoding the plan. |
+| `delta` | Check that `base` matches the current cursor. Replace changed entries in `reports`, `times`, `events` and `tests` by ID. Apply the new state, done count, cursor and any review change. A null review clears the old verdict. |
+
+On a mismatch, request a fresh snapshot without `since`. Each server keeps up to 32 snapshots in memory. Active views check about once per second, hidden views pause, and completed cards check less often. The browser sends an ETag for the plan list so unchanged catalogs return no body.
 
 ## View delegation activity
 
@@ -138,6 +156,30 @@ Default model names, effort and deadlines are in [models.json](models.json). For
 
 ## Model calls and path validation
 
+### Submit a focused plan directly
+
+When the coordinator already has the scope and checks, include `proposal` in the usual focused `plan` or `revise` call. Keep the request, turn, hypothesis and sourced findings. Deleg8r validates the proposal locally and skips the separate planner call. For example, a proposal for a single file could look like this.
+
+```json
+{
+  "goal": "Keep offline edits after reconnecting",
+  "steps": [
+    {"id":"sync","mode":"write","paths":["sync.py"],"needs":[],
+     "brief":"Replay pending edits when reconnecting.","done_when":"An offline edit survives a reconnect."}
+  ],
+  "test_matrix": [
+    {"id":"reconnect","scenario":"Edit offline, reconnect and reload",
+     "expected":"The edit persists","required":"yes","finding":"f1"}
+  ]
+}
+```
+
+Use one or two steps. Findings are numbered from `f1` in order of first appearance, or use an empty finding for a task-wide check. A revision supplies the new steps and can send an empty `test_matrix` to retain previous checks. Use `retired_checks` only for superseded requirements. Invalid proposals fail locally and preserve the current revision. The normal path, dependency, dispatch and final verification checks still apply. Omit `proposal` for ambiguous scope, complex work, or a planner memory lookup. Use a plain continuation to keep current progress.
+
+The card identifies the model requested from the CLI for that revision or the coordinator that supplied the proposal. Include `coordinator_model` inside the proposal when known. Send the actual worker's `agent_model` with the running report or later at sign-off. Worker handoffs request this ID when available. Missing identity stays unreported. The planner and worker may be different models.
+
+### Planner calls
+
 The MCP runs locally. Uncached model triage can send up to 2,000 characters of the prompt through the registered client's CLI. Planning and revision can send task details, findings, project hints, recalled notes and prior work. Complex review can also send evidence. Check that the model destination is approved for the data involved. Hook trust alone does not establish this.
 
 The MCP tool descriptions show the CLI and configured model names when the client lists tools. After changing models, refresh the tool list or use `setup` with `action="inspect"` to check the current settings. Model names alone do not verify the provider endpoint or grant permission to share repository data.
@@ -205,9 +247,13 @@ deleg8r measure --client codex --chat "$(deleg8r chat)" --task "$TASK_ID" \
 
 Use Codex `exec --json` output or a Claude `--output-format json` result with `--client claude`. You can pipe stdout directly instead of saving it. The command prints normalized counters and stores no worker output. Keep any raw output private. Missing counters, decreasing totals, stale revisions, mismatched names and completed steps are rejected. Repeated imports replace the cumulative total for that step. For multiple invocations supply cumulative data. The normal completion report inherits the measurement.
 
+When recording a running step, `measure` also saves an unambiguous model ID from Codex turn metadata or Claude's result metadata (`model` or `modelUsage`). Multiple distinct IDs leave the model unspecified. A conflicting ID cannot overwrite a previously reported model.
+
 Without a target, `deleg8r measure --client codex` only prints counters. Native workers whose host supplies neither CLI output nor token counters remain unmeasured. Never substitute estimates for missing counts.
 
 ## Usage and limits
+
+For a reproducible offline comparison run `python3 benchmark_progress.py --source /path/to/baseline` and `python3 benchmark_progress.py`. Both use the same synthetic two-step lifecycle, temporary SQLite databases and a stubbed planner. The output separates planner call count, median local processing time, JSON response sizes and legacy Markdown formatting. It excludes model generation, host rendering and network time. Use `deleg8r transcript --chat KEY` for observed tool and model durations.
 
 Call the read-only MCP tool `usage` with `{"thread":"<memory key>"}` from the prompt hook. Add `"task_id":"<id>"` to narrow the totals to one task across its revisions. The thread view also includes direct prompts, failed planning attempts and calls without task IDs recorded since this upgrade.
 
