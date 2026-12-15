@@ -140,7 +140,7 @@ class DelegationFlow(unittest.TestCase):
         initial = tool("setup")
         self.assertEqual(initial["client"], client)
         self.assertIsNone(initial["next_scope"])
-        self.assertEqual(initial["limits"]["parallel"], 2)
+        self.assertEqual(initial["limits"]["parallel"], 4)
         self.assertEqual(initial["project_root"], str(log.parent.resolve()))
         self.assertEqual(initial["client_profile"], {"version": 1})
         self.assertIn("error", tool("setup", action="apply", scope="client", models={"focused": "--flag"}))
@@ -576,14 +576,14 @@ class RoutingTests(unittest.TestCase):
         with patch("delegate.ask", return_value=response(1)):
             task = call_tool(self.store, self.config, "codex", "plan", args)
         revision = dict(thread=self.thread, task_id=task["task_id"], revision=1, request=args["request"])
-        with patch("delegate.ask", side_effect=[response(3), response(2)]) as ask:
+        with patch("delegate.ask", side_effect=[response(5), response(2)]) as ask:
             result = call_tool(self.store, self.config, "codex", "revise", revision)
             self.assertEqual((result["revision"], result["tier"], len(result["plan"]["steps"])), (2, "focused", 2))
             self.assertEqual(ask.call_count, 2)
-            self.assertIn("at most 2 steps", ask.call_args.args[3])
+            self.assertIn("at most 4 steps", ask.call_args.args[3])
 
         revision["revision"] = 2
-        with patch("delegate.ask", return_value=response(3)) as ask:
+        with patch("delegate.ask", return_value=response(5)) as ask:
             with self.assertRaisesRegex(ValueError, "focused plan has too many steps"):
                 call_tool(self.store, self.config, "codex", "revise", revision)
             self.assertEqual(ask.call_count, 2)
@@ -603,7 +603,7 @@ class RoutingTests(unittest.TestCase):
             self.assertEqual(len(result["plan"]["steps"]), 4)
 
         self.config["codex"]["limits"]["model_calls"] = 8
-        with patch("delegate.ask", return_value=response(3)) as ask:
+        with patch("delegate.ask", return_value=response(5)) as ask:
             with self.assertRaisesRegex(ValueError, "focused plan has too many steps"):
                 call_tool(self.store, self.config, "codex", "revise", revision)
             self.assertEqual(ask.call_count, 1)

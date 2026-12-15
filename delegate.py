@@ -36,8 +36,8 @@ PLANNER = """Plan the latest legitimate coding task with the smallest useful spl
 Keep separately trackable milestones as distinct steps with descriptive IDs, even for local work.
 Do not combine the whole task into one review step when multiple deliverables were requested.
 When supplied, use project_markers to target relevant checks and parallel as the host's
-concurrency limit. Avoid redundant workers. Assign at least one worker. The host coordinates, integrates and verifies. Use up to two steps for focused
-and up to four for complex. Dependencies must refer to earlier steps. Write steps own
+concurrency limit. Avoid redundant workers. Assign at least one worker. The host coordinates, integrates and verifies. Prefer one or two steps for focused work.
+Use up to four for distinct workstreams in either tier. Dependencies must refer to earlier steps. Write steps own
 specific repository-relative paths. Parallelizable writers must have disjoint paths.
 Use literal files or directories like src/main.py or tests. Use forward slashes,
 no globs, line numbers, absolute paths, dot segments, repeated or trailing slashes.
@@ -83,7 +83,7 @@ TIER = choice("focused", "complex")
 # directly. Revisions may omit unchanged checks, just like the CLI planner.
 PROPOSAL = object_schema({
     **PLAN["properties"],
-    "steps": {**PLAN["properties"]["steps"], "minItems": 1, "maxItems": 2},
+    "steps": {**PLAN["properties"]["steps"], "minItems": 1},
     "coordinator_model": string(120),
 }, ("retired_checks", "coordinator_model"))
 REVISION_PROPOSAL = object_schema({
@@ -200,15 +200,14 @@ def project_root(cwd):
 def effective_settings(config, client, base, project):
     settings = dict(config.get(client, {}))
     limits = dict(client_limits(config, client))
-    if base and "parallel" not in base:
-        limits.setdefault("parallel", 2)
+    limits.setdefault("parallel", 4)
     agents = {}
     for profile in (base, project):
         if profile is None:
             continue
         agents.update(profile.get("agents", {}))
         if "parallel" in profile:
-            limits["parallel"] = min(limits.get("parallel", 4), profile["parallel"])
+            limits["parallel"] = min(limits["parallel"], profile["parallel"])
     for tier, model in (base or {}).get("models", {}).items():
         if tier in settings:
             settings[tier] = {**settings[tier], "model": model}
@@ -391,14 +390,14 @@ def paths_overlap(paths, owned):
     return any(a == b or a in b.parents or b in a.parents for a in paths for b in owned)
 
 
-STEP_LIMITS = {"focused": 2, "complex": PLAN["properties"]["steps"]["maxItems"]}
+STEP_LIMIT = PLAN["properties"]["steps"]["maxItems"]
 
 
 def apply_plan_rules(plan, tier, *, existing=0):
     if existing and len(plan["steps"]) > 32:
         raise PlanSizeError("An extended plan supports at most 32 steps")
-    if not existing and len(plan["steps"]) > STEP_LIMITS[tier]:
-        raise PlanSizeError(f"The {tier} plan has too many steps (maximum {STEP_LIMITS[tier]})")
+    if not existing and len(plan["steps"]) > STEP_LIMIT:
+        raise PlanSizeError(f"The {tier} plan has too many steps (maximum {STEP_LIMIT})")
     earlier = {}
     for index, step in enumerate(plan["steps"]):
         step_id = step["id"]
@@ -639,7 +638,7 @@ def call_tool(store, config, client, name, args):
     _, base, project, _ = load_profiles(store, client, thread)
     config, agents = effective_settings(config, client, base, project)
     limits = config[client]["limits"]
-    parallel = limits.get("parallel", 4)
+    parallel = limits["parallel"]
     if name == "report":
         task = store.report(client=client, parallel=parallel, **args)
         key = args["step_id"]
@@ -739,7 +738,7 @@ def revision_context(task):
 def plan_task(store, config, client, args, previous, project, agents):
     thread = args["thread"]
     limits = config[client]["limits"]
-    parallel = limits.get("parallel", 4)
+    parallel = limits["parallel"]
     name = "revise" if previous else "plan"
     tier = args.get("tier", previous["tier"] if previous else "focused")
     query = args.get("memory_query", "")
@@ -832,9 +831,8 @@ def plan_task(store, config, client, args, previous, project, agents):
                     raise
                 config = {**config, client: {**config[client], tier: {**settings, "seconds": remaining}}}
                 if isinstance(error, PlanSizeError):
-                    limit = STEP_LIMITS[tier]
                     instruction += (
-                        f"\nPrevious validation error: {error}. Return at most {limit} steps. "
+                        f"\nPrevious validation error: {error}. Return at most {STEP_LIMIT} steps. "
                         "Combine related work or sequence dependent work. "
                         "Preserve all requirements and checks. Never widen write scope."
                     )
@@ -976,7 +974,7 @@ def hook_context(client, thread, turn, route, routing):
             "For delegated work you are the coordinator. When planning or revising, scout read-only once, then plan/revise with turn, "
             "hypothesis and sourced findings. For focused work with clear scope and checks, include proposal "
             "in plan/revise to skip a planner call, with coordinator_model when known. Otherwise omit proposal. "
-            "Fetch handoff for each ready step. Use targeted approved memory_query or evidence_query when relevant. "
+            "Dispatch only IDs in ready, even in Ultracode mode. Fetch handoff before spawning each worker. Use targeted approved memory_query or evidence_query when relevant. "
             "Send each fresh native subagent the full handoff (task goal, assigned step, IDs and reply instructions) "
             "and relevant checks only, without inherited chat. Require its model at startup and completion. "
             "Workers must not delegate. Report running immediately with real agent_name "
