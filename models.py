@@ -96,17 +96,18 @@ TEST_RESULT = object_schema({
     "evidence": string(450),
     "baseline": string(240),
 }, ("baseline",))
+MAX_STEPS = 32
 STEP = object_schema({
     "id": string(16),
     "brief": string(450),
     "mode": choice("read", "write"),
     "paths": array(string(180), 8),
-    "needs": array(string(16), 4),
+    "needs": array(string(16), MAX_STEPS - 1),
     "done_when": string(180),
 })
 PLAN = object_schema({
     "goal": string(240),
-    "steps": array(STEP, 4),
+    "steps": array(STEP, MAX_STEPS),
     "test_matrix": array(CHECK, 8, 1),
     "retired_checks": array(string(16), 8),
 })
@@ -216,7 +217,7 @@ def ask(config, client, tier, instruction, data, schema, on_usage=None):
         empty_mcp.write_text('{"mcpServers":{}}', encoding="utf-8")
         if client == "claude":
             env.pop("CLAUDECODE", None)
-            env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = "256" if short else "2500"
+            env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = "256" if short else ("8192" if "steps" in schema["properties"] else "2500")
             argv = [
                 "claude", "--print", "--safe-mode", "--no-session-persistence",
                 "--strict-mcp-config", "--mcp-config", str(empty_mcp),

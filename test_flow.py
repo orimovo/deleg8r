@@ -69,7 +69,7 @@ class DelegationFlow(unittest.TestCase):
             binary.write_text(FAKE_MODEL, encoding="utf-8")
             binary.chmod(0o700)
         log = root / "calls.jsonl"
-        env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+        env = dict(os.environ, CODEX_HOME=str(root), DELEG8R_HOST_CAPACITY="", PATH=f"{root}:{os.environ['PATH']}",
                    DELEGATION_TEST_CALLS=str(log))
         base = [sys.executable, str(ENTRY)]
         options = ["--client", client, "--db", str(root / "state.sqlite3")]
@@ -140,7 +140,7 @@ class DelegationFlow(unittest.TestCase):
         initial = tool("setup")
         self.assertEqual(initial["client"], client)
         self.assertIsNone(initial["next_scope"])
-        self.assertEqual(initial["limits"]["parallel"], 4)
+        self.assertEqual(initial["limits"]["parallel"], 32)
         self.assertEqual(initial["project_root"], str(log.parent.resolve()))
         self.assertEqual(initial["client_profile"], {"version": 1})
         self.assertIn("error", tool("setup", action="apply", scope="client", models={"focused": "--flag"}))
@@ -576,21 +576,21 @@ class RoutingTests(unittest.TestCase):
         with patch("delegate.ask", return_value=response(1)):
             task = call_tool(self.store, self.config, "codex", "plan", args)
         revision = dict(thread=self.thread, task_id=task["task_id"], revision=1, request=args["request"])
-        with patch("delegate.ask", side_effect=[response(5), response(2)]) as ask:
+        with patch("delegate.ask", side_effect=[response(33), response(2)]) as ask:
             result = call_tool(self.store, self.config, "codex", "revise", revision)
             self.assertEqual((result["revision"], result["tier"], len(result["plan"]["steps"])), (2, "focused", 2))
             self.assertEqual(ask.call_count, 2)
-            self.assertIn("at most 4 steps", ask.call_args.args[3])
+            self.assertIn("at most 32 steps", ask.call_args.args[3])
 
         revision["revision"] = 2
-        with patch("delegate.ask", return_value=response(5)) as ask:
+        with patch("delegate.ask", return_value=response(33)) as ask:
             with self.assertRaisesRegex(ValueError, "focused plan has too many steps"):
                 call_tool(self.store, self.config, "codex", "revise", revision)
             self.assertEqual(ask.call_count, 2)
             self.assertEqual(call_tool(self.store, self.config, "codex", "status",
                                        dict(thread=self.thread, task_id=task["task_id"])), result)
 
-        counts = iter([5, 4])
+        counts = iter([33, 32])
 
         def model(*args, **kwargs):
             plan = response(next(counts))
@@ -599,11 +599,11 @@ class RoutingTests(unittest.TestCase):
 
         with patch("delegate.ask", side_effect=model) as ask:
             result = call_tool(self.store, self.config, "codex", "plan", dict(args, tier="complex"))
-            self.assertIn("at most 4 steps", ask.call_args.args[3])
-            self.assertEqual(len(result["plan"]["steps"]), 4)
+            self.assertIn("at most 32 steps", ask.call_args.args[3])
+            self.assertEqual(len(result["plan"]["steps"]), 32)
 
         self.config["codex"]["limits"]["model_calls"] = 8
-        with patch("delegate.ask", return_value=response(5)) as ask:
+        with patch("delegate.ask", return_value=response(33)) as ask:
             with self.assertRaisesRegex(ValueError, "focused plan has too many steps"):
                 call_tool(self.store, self.config, "codex", "revise", revision)
             self.assertEqual(ask.call_count, 1)
