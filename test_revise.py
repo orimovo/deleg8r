@@ -139,6 +139,37 @@ class RevisionTests(unittest.TestCase):
                     self.revise(proposal=valid, **options)
             self.assertEqual(self.store.get_task(self.thread, "codex", self.task["id"]), self.task)
 
+    def test_four_workers_on_extended_focused_plan(self):
+        key = dict(thread=self.thread, task_id=self.task["id"])
+        def tool(name, **changes):
+            return call_tool(self.store, self.config, "codex", name, dict(key, revision=1, **changes))
+
+        self.dispatch()
+        ids = ["parser", "syntax", "values"]
+        steps = [dict(self.step, id=name, paths=[name + ".py"]) for name in ids]
+        ready = tool("append", steps=steps)["ready"]
+        for name in reversed(ids):
+            tool("report", step_id=name, status="running", agent_name=name, evidence="")
+        self.assertEqual(ready, ids)
+        reports = call_tool(self.store, self.config, "codex", "status", key)["reports"]
+        self.assertEqual({k: r["status"] for k, r in reports.items()},
+                         dict.fromkeys(["fix", *ids], "running"))
+
+    def test_four_step_focused_proposal_respects_explicit_limit(self):
+        self.config["codex"]["limits"]["parallel"] = 2
+        ids = ["parser", "syntax", "values", "tests"]
+        steps = [dict(self.step, id=name, paths=[name + ".py"]) for name in ids]
+        result = self.revise(proposal=dict(goal="Cover parser", steps=steps, test_matrix=[]))
+        self.assertEqual(result["ready"], ids[:2])
+        def start(name):
+            return call_tool(self.store, self.config, "codex", "report",
+                             dict(thread=self.thread, task_id=self.task["id"], revision=2,
+                                  step_id=name, status="running", agent_name=name, evidence=""))
+        start("parser")
+        self.assertEqual(start("syntax")["ready"], [])
+        with self.assertRaisesRegex(ValueError, "ready"):
+            start("values")
+
     def test_append_during_work_and_after_review(self):
         import progress
         key = self.task["id"]

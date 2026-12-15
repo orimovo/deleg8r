@@ -174,7 +174,7 @@ When the coordinator already has the scope and checks, include `proposal` in the
 }
 ```
 
-Use one or two steps. Findings are numbered from `f1` in order of first appearance, or use an empty finding for a task-wide check. A revision supplies the new steps and can send an empty `test_matrix` to retain previous checks. Use `retired_checks` only for superseded requirements. Invalid proposals fail locally and preserve the current revision. The normal path, dependency, dispatch and final verification checks still apply. Omit `proposal` for ambiguous scope, complex work, or a planner memory lookup. Use a plain continuation to keep current progress.
+Prefer one or two steps for small tasks. Use up to four for distinct workstreams. Findings are numbered from `f1` in order of first appearance, or use an empty finding for a task-wide check. A revision supplies the new steps and can send an empty `test_matrix` to retain previous checks. Use `retired_checks` only for superseded requirements. Invalid proposals fail locally and preserve the current revision. The normal path, dependency, dispatch and final verification checks still apply. Omit `proposal` for ambiguous scope, complex work, or a planner memory lookup. Use a plain continuation to keep current progress.
 
 The card identifies the model requested from the CLI for that revision or the coordinator that supplied the proposal. Include `coordinator_model` inside the proposal when known. Each worker reports its own `agent_model` separately. Never infer it from the planner or coordinator.
 
@@ -205,7 +205,7 @@ The MCP runs locally. Uncached model triage can send up to 2,000 characters of t
 
 The MCP tool descriptions show the CLI and configured model names when the client lists tools. After changing models, refresh the tool list or use `setup` with `action="inspect"` to check the current settings. Model names alone do not verify the provider endpoint or grant permission to share repository data.
 
-Include known repository-relative files or directories in findings when permitted. For example, use `src/parser.py` or `tests`. Generated steps cannot use globs, line numbers, absolute paths or trailing slashes. Only reads can use `[]` or `.` for the whole repository. Focused plans allow up to two steps and complex plans allow up to four. Revisions inherit the current tier unless you pass a new one. Set `tier` to `complex` when you need three or four distinct steps. Invalid scopes and oversized plans share one retry within the original tier, timeout and model budget. Both calls count towards usage. A failed retry leaves any existing revision intact.
+Include known repository-relative files or directories in findings when permitted. For example, use `src/parser.py` or `tests`. Generated steps cannot use globs, line numbers, absolute paths or trailing slashes. Only reads can use `[]` or `.` for the whole repository. Both tiers allow up to four initial steps. Revisions inherit the current tier unless you pass a new one. Invalid scopes and oversized plans share one retry within the original tier, timeout and model budget. Both calls count towards usage. A failed retry leaves any existing revision intact.
 
 ## Automatic client and project setup
 
@@ -293,7 +293,7 @@ To control overhead, add an optional `limits` object beside `triage`, `focused` 
 
 Calls and tokens default to unlimited. They cover deleg8r model attempts per client and thread, including failures. Set either to zero to disable new model calls. `thread_remaining` shows configured balances even on task queries. Token limits check measured usage before each call. A final call can exceed the threshold. An in-flight or unmeasured call leaves the token balance unknown and stops further model calls while that limit applies. The host can continue locally. Complex review still requires its model call. These controls cannot enforce provider account quotas or native worker spending.
 
-`parallel` limits running steps per task (1–4, automatic default 2). Dispatch only the returned `ready` IDs and report each as running. Match the suggested `role` to an available native agent. Read steps use an explorer or reviewer, test-only writes use a test writer, and other writes use an implementer. The host controls dispatch and permissions. A role never expands path scope.
+`parallel` limits running steps per task (1–4, automatic default 4). Ultracode can run four independent workers on a focused plan without a tier change. Explicit client, project and model configuration limits still apply. Dispatch only the returned `ready` IDs and report each as running. Match the suggested `role` to an available native agent. Read steps use an explorer or reviewer, test-only writes use a test writer, and other writes use an implementer. The host controls dispatch and permissions. A role never expands path scope.
 
 ## Coordinator and workers
 
