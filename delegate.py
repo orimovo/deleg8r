@@ -17,10 +17,10 @@ from itertools import islice
 from pathlib import Path, PurePosixPath
 
 if __package__:
-    from .models import FINDING, PLAN, ROUTE, TEST_RESULT, PlanSizeError, array, ask, choice, integer, object_schema, string, validate
+    from .models import FINDING, MAX_STEPS, PLAN, ROUTE, TEST_RESULT, PlanSizeError, array, ask, choice, integer, object_schema, string, validate
     from .store import PROFILE_VERSION, Store, project_file, project_sample, ready_steps
 else:
-    from models import FINDING, PLAN, ROUTE, TEST_RESULT, PlanSizeError, array, ask, choice, integer, object_schema, string, validate
+    from models import FINDING, MAX_STEPS, PLAN, ROUTE, TEST_RESULT, PlanSizeError, array, ask, choice, integer, object_schema, string, validate
     from store import PROFILE_VERSION, Store, project_file, project_sample, ready_steps
 
 
@@ -37,7 +37,7 @@ Keep separately trackable milestones as distinct steps with descriptive IDs, eve
 Do not combine the whole task into one review step when multiple deliverables were requested.
 When supplied, use project_markers to target relevant checks and parallel as the host's
 concurrency limit. Avoid redundant workers. Assign at least one worker. The host coordinates, integrates and verifies. Prefer one or two steps for focused work.
-Use up to four for distinct workstreams in either tier. Dependencies must refer to earlier steps. Write steps own
+Use up to 32 steps only for distinct workstreams in either tier. Schedule in batches when parallel is lower. Dependencies must refer to earlier steps. Write steps own
 specific repository-relative paths. Parallelizable writers must have disjoint paths.
 Use literal files or directories like src/main.py or tests. Use forward slashes,
 no globs, line numbers, absolute paths, dot segments, repeated or trailing slashes.
@@ -69,7 +69,7 @@ TASK = {"thread": THREAD, "task_id": string(32)}
 PROGRESS_INPUT = object_schema({**TASK, "since": string(100)}, ("since",))
 REPORT_OUTPUT = object_schema({
     "task_id": TASK["task_id"], "revision": integer(1, 1000000),
-    "ready": array(string(16), 4), "done": integer(0, 32), "total": integer(0, 32),
+    "ready": array(string(16), MAX_STEPS), "done": integer(0, MAX_STEPS), "total": integer(0, MAX_STEPS),
     "step": object_schema({
         "id": string(16), "status": choice("running", "blocked", "done"),
         "agent_name": {"type": ["string", "null"]}, "agent_model": {"type": ["string", "null"]},
@@ -90,7 +90,9 @@ REVISION_PROPOSAL = object_schema({
     **PROPOSAL["properties"],
     "test_matrix": {**PLAN["properties"]["test_matrix"], "minItems": 0},
 }, ("retired_checks", "coordinator_model"))
+FREE_SLOTS = {**integer(0, MAX_STEPS), "description": "Currently free native worker slots, excluding busy workers. Applies only to this call."}
 PLAN_INPUT = {
+    "host_capacity": {**integer(1, MAX_STEPS), "description": "Total native worker capacity for this task, including running workers. Omit if unknown."},
     "request": string(6000), "tier": TIER, "memory_query": string(240, 0),
     "hypothesis": string(220), "findings": array(FINDING, 8, 1), "turn": string(160),
 }
@@ -107,7 +109,7 @@ TOOLS = {
         "Inspect automatic settings or apply/reset client defaults or portable project overrides. "
         "Use only available native agent names and explicitly selected client models. Apply replaces that scope.",
         object_schema({"thread": THREAD, "action": choice("inspect", "apply", "reset"),
-                       "scope": choice("client", "project"), "parallel": integer(1, 4),
+                       "scope": choice("client", "project"), "parallel": integer(1, MAX_STEPS),
                        "agents": object_schema({role: string(80) for role in ROLES}, ROLES),
                        "models": object_schema({tier: string(100) for tier in TIERS}, TIERS)},
                       ("action", "scope", "parallel", "agents", "models")),
@@ -124,21 +126,21 @@ TOOLS = {
         "Get the task goal, assigned step and model check-in instructions. Pass this packet to the worker. "
         "Use memory_query for approved notes or evidence_query for up to two matching completed step reports from other tasks in this chat and project. Check relevance and approval before forwarding.",
         object_schema({**TASK, "revision": integer(1, 1000000), "step_id": string(16),
-                       "memory_query": string(240, 0), "evidence_query": string(240, 0)},
-                      ("memory_query", "evidence_query")),
+                       "memory_query": string(240, 0), "evidence_query": string(240, 0), "available_slots": FREE_SLOTS},
+                      ("memory_query", "evidence_query", "available_slots")),
     ),
     "plan": (
         "For clear focused work supply proposal for local validation without a planner call. Otherwise send "
         "the request, hypothesis, findings, project hints and optional recalled notes via {client} CLI "
         "for worker briefs and a test matrix. Include known relative paths. Configured models are "
         "focused ({focused}) and complex ({complex}). Use only approved data.",
-        object_schema({"thread": THREAD, **PLAN_INPUT, "proposal": PROPOSAL}, ("memory_query", "turn", "proposal")),
+        object_schema({"thread": THREAD, **PLAN_INPUT, "proposal": PROPOSAL}, ("memory_query", "turn", "proposal", "host_capacity")),
     ),
     "append": (
         "Add steps, acceptance criteria on existing steps, or plan checks in place. Send only additions "
         "with fresh IDs. Criteria create required unchecked tests. Keep current workers and revision.",
         object_schema({**TASK, "revision": integer(1, 1000000), "turn": string(160),
-                       "steps": array(PLAN["properties"]["steps"]["items"], 4),
+                       "steps": PLAN["properties"]["steps"],
                        "criteria": array(object_schema({"step_id": string(16), "id": string(16),
                                                        "text": string(180)}), 8),
                        "checks": array(PLAN["properties"]["test_matrix"]["items"], 8)},
@@ -148,22 +150,22 @@ TOOLS = {
         "Unchanged completed steps carry over. Use rerun for explicit resets. Reuse continuations or supply a focused proposal locally. Otherwise send steering, prior evidence, project hints and optional "
         "recalled notes via {client} CLI. Inherits the task tier unless specified. Configured models are "
         "focused ({focused}) and complex ({complex}). Reconcile workers first. Use only approved data.",
-        object_schema({**TASK, "revision": integer(1, 1000000), **PLAN_INPUT, "rerun": array(string(16), 4), "proposal": REVISION_PROPOSAL},
-                      ("tier", "memory_query", "hypothesis", "findings", "turn", "proposal", "rerun")),
+        object_schema({**TASK, "revision": integer(1, 1000000), **PLAN_INPUT, "rerun": array(string(16), MAX_STEPS), "proposal": REVISION_PROPOSAL},
+                      ("tier", "memory_query", "hypothesis", "findings", "turn", "proposal", "rerun", "host_capacity")),
     ),
     "usage": (
         "Show measured coordination and per-agent token counts, step coverage, tool calls, estimated skipped triage savings and remaining thread limits.",
         object_schema(TASK, ("task_id",)),
     ),
     "status": ("Return the current plan, worker reports, and dependency-ready step IDs. Optional revision is advisory.",
-               object_schema({**TASK, "revision": integer(1, 1000000)}, ("revision",))),
+               object_schema({**TASK, "revision": integer(1, 1000000), "available_slots": FREE_SLOTS}, ("revision", "available_slots"))),
     "integration": (
         "Report host checks as running, passed, failed or not_run against a snapshot before final review.",
         object_schema({**TASK, "revision": integer(1, 1000000),
                        "tests": array({**TEST_RESULT, "properties": {**TEST_RESULT["properties"],
                            "outcome": choice("running", "passed", "failed", "not_run")}}, 8, 1)})),
     "report": (
-        "Report running with agent_name. Send the worker's runtime agent_model immediately or update running on receipt. "
+        "Report already-running workers with agent_name even when slots are full. Send the worker's runtime agent_model immediately or update running on receipt. "
         "Done requires a recorded or supplied agent_model. Never guess. List files actually changed in changed_paths. "
         "Include matrix results and optional cumulative worker token and tool counts as usage.",
         object_schema({**TASK, "revision": integer(1, 1000000), "step_id": string(16),
@@ -197,10 +199,28 @@ def project_root(cwd):
     return ""
 
 
+def native_capacity(client):
+    """Read host ceilings. Live availability comes from the coordinator."""
+    value = os.environ.get("DELEG8R_HOST_CAPACITY", "")
+    ceiling = int(value) if value.isdecimal() and len(value) <= 9 and int(value) else MAX_STEPS
+    if client == "codex":
+        try:
+            import tomllib
+            home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+            with (home / "config.toml").open("rb") as source:
+                agents = tomllib.load(source).get("agents")
+            threads = agents.get("max_threads") if isinstance(agents, dict) else None
+            if type(threads) is int and threads > 0:
+                ceiling = min(ceiling, threads)
+        except (ImportError, OSError, ValueError, RuntimeError):
+            pass  # Optional on Python versions without tomllib or hosts without a config.
+    return min(ceiling, MAX_STEPS)
+
+
 def effective_settings(config, client, base, project):
     settings = dict(config.get(client, {}))
     limits = dict(client_limits(config, client))
-    limits.setdefault("parallel", 4)
+    limits["parallel"] = min(limits.get("parallel", MAX_STEPS), native_capacity(client))
     agents = {}
     for profile in (base, project):
         if profile is None:
@@ -235,7 +255,7 @@ CONVENTIONS = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", ".editorconfig",
 MARKERS = tuple(sorted(set(CONVENTIONS).union(*STACKS.values(), *TESTS.values())))
 DETECTED = {"markers": MARKERS, "stack": tuple(STACKS), "tests": tuple(TESTS),
             "conventions": CONVENTIONS}
-PROJECT_OPTIONS = object_schema({"parallel": integer(1, 4),
+PROJECT_OPTIONS = object_schema({"parallel": integer(1, MAX_STEPS),
                                  "agents": object_schema({role: string(80) for role in ROLES}, ROLES)},
                                 ("parallel", "agents"))
 PROJECT_SCHEMA = object_schema({
@@ -390,14 +410,9 @@ def paths_overlap(paths, owned):
     return any(a == b or a in b.parents or b in a.parents for a in paths for b in owned)
 
 
-STEP_LIMIT = PLAN["properties"]["steps"]["maxItems"]
-
-
 def apply_plan_rules(plan, tier, *, existing=0):
-    if existing and len(plan["steps"]) > 32:
-        raise PlanSizeError("An extended plan supports at most 32 steps")
-    if not existing and len(plan["steps"]) > STEP_LIMIT:
-        raise PlanSizeError(f"The {tier} plan has too many steps (maximum {STEP_LIMIT})")
+    if len(plan["steps"]) > MAX_STEPS:
+        raise PlanSizeError(f"The {tier} plan has too many steps (maximum {MAX_STEPS})")
     earlier = {}
     for index, step in enumerate(plan["steps"]):
         step_id = step["id"]
@@ -426,23 +441,23 @@ def client_limits(config, client):
     limits = config.get(client, {}).get("limits", {})
     validate(limits, object_schema({
         "model_calls": integer(0, 10**9), "model_tokens": integer(0, 10**12),
-        "parallel": integer(1, 4),
+        "parallel": integer(1, MAX_STEPS),
     }, ("model_calls", "model_tokens", "parallel")), "limits")
     return limits
 
 
-def status(task, parallel=4):
+def status(task, parallel=MAX_STEPS, available_slots=MAX_STEPS):
     reports = task["reports"]
     return {
         "task_id": task["id"], "revision": task["revision"], "tier": task["tier"],
         "plan": task["plan"], "reports": reports, "tests": task["tests"],
-        "ready": ready_steps(task, parallel),
+        "ready": ready_steps(task, parallel, available_slots),
     }
 
 
 def handoff(store, task, args, parallel):
     step_id = args["step_id"]
-    if step_id not in ready_steps(task, parallel):
+    if step_id not in ready_steps(task, parallel, args.get("available_slots", MAX_STEPS)):
         raise ValueError("Only ready steps can be handed off")
     step = next(item for item in task["plan"]["steps"] if item["id"] == step_id)
     query = args.get("memory_query", "").strip()
@@ -675,7 +690,7 @@ def call_tool(store, config, client, name, args):
         return {**store.usage_summary(thread, client, args.get("task_id")),
                 "thread_remaining": store.model_budget(thread, client, limits)}
     if name == "status":
-        return status(previous, parallel)
+        return status(previous, parallel, args.get("available_slots", MAX_STEPS))
     if previous and args["revision"] != previous["revision"]:
         raise ValueError("Stale revision. Fetch status before continuing.")
     if name == "append":
@@ -743,12 +758,17 @@ def plan_task(store, config, client, args, previous, project, agents):
     tier = args.get("tier", previous["tier"] if previous else "focused")
     query = args.get("memory_query", "")
     old_plan = previous["plan"] if previous else {}
+    capacity = args.get("host_capacity", old_plan.get("host_capacity"))
+    if capacity is not None:
+        parallel = min(parallel, capacity)
     hypothesis, findings = plan_evidence(old_plan, args)
     turn = args.get("turn")
 
     def persist(plan, model_call):
         plan = finish_plan(plan, previous, hypothesis, findings)
         plan["requires_dispatch"] = True
+        if capacity is not None:
+            plan["host_capacity"] = capacity
         if model_call is None:
             plan["planner"] = {"source": "coordinator"}
             if "coordinator_model" in plan:
@@ -776,8 +796,9 @@ def plan_task(store, config, client, args, previous, project, agents):
             and findings == old_plan.get("findings") and old_plan.get("test_matrix")
             and old_plan.get("requires_dispatch")):
         if args.get("rerun"):
-            return status(store.revise(previous, tier, old_plan, turn, rerun=args["rerun"]), parallel)
-        return status(store.reuse_plan(previous, turn), parallel)
+            plan = dict(old_plan, host_capacity=capacity) if capacity is not None else old_plan
+            return status(store.revise(previous, tier, plan, turn, rerun=args["rerun"]), parallel)
+        return status(store.reuse_plan(previous, turn, capacity), parallel)
     task_data = {
         "request": args["request"], "tier": tier,
         "hypothesis": hypothesis, "findings": findings[-8:],
@@ -832,7 +853,7 @@ def plan_task(store, config, client, args, previous, project, agents):
                 config = {**config, client: {**config[client], tier: {**settings, "seconds": remaining}}}
                 if isinstance(error, PlanSizeError):
                     instruction += (
-                        f"\nPrevious validation error: {error}. Return at most {STEP_LIMIT} steps. "
+                        f"\nPrevious validation error: {error}. Return at most {MAX_STEPS} steps. "
                         "Combine related work or sequence dependent work. "
                         "Preserve all requirements and checks. Never widen write scope."
                     )
@@ -974,7 +995,10 @@ def hook_context(client, thread, turn, route, routing):
             "For delegated work you are the coordinator. When planning or revising, scout read-only once, then plan/revise with turn, "
             "hypothesis and sourced findings. For focused work with clear scope and checks, include proposal "
             "in plan/revise to skip a planner call, with coordinator_model when known. Otherwise omit proposal. "
-            "Dispatch only IDs in ready, even in Ultracode mode. Fetch handoff before spawning each worker. Use targeted approved memory_query or evidence_query when relevant. "
+            "Supply host_capacity on plan when known (total native workers, capped at 32). "
+            "Check native availability before dispatch. Pass available_slots to status and handoff when known. "
+            "Spawn only ready IDs within free slots. Report every already-running worker even if capacity is exhausted. "
+            "Fetch handoff before spawning each worker. Use targeted approved memory_query or evidence_query when relevant. "
             "Send each fresh native subagent the full handoff (task goal, assigned step, IDs and reply instructions) "
             "and relevant checks only, without inherited chat. Require its model at startup and completion. "
             "Workers must not delegate. Report running immediately with real agent_name "
@@ -1114,7 +1138,10 @@ def dispatch(store, config, client, method, params):
                         current = store.get_task(thread, client, task_id)
                         _, base, project, _ = load_profiles(store, client, thread)
                         effective, _ = effective_settings(config, client, base, project)
-                        ready = ready_steps(current, client_limits(effective, client).get("parallel", 4))
+                        slots = arguments.get("available_slots", MAX_STEPS) if name == "handoff" else MAX_STEPS
+                        if type(slots) is not int or not 0 <= slots <= MAX_STEPS:
+                            slots = 0
+                        ready = ready_steps(current, client_limits(effective, client)["parallel"], slots)
                         running = [k for k, v in current["reports"].items() if v["status"] == "running"]
                         message += (f" Current revision {current['revision']}. Ready: {ready}. Running: {running}. "
                                     "Correct the rejected call before dispatching dependent steps.")

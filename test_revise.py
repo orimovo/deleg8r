@@ -1,11 +1,12 @@
 """Local continuations and incremental revisions against a real task store."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from delegate import PLAN, call_tool, thread_key, validate
+from delegate import PLAN, REPORT_OUTPUT, native_capacity, call_tool, thread_key, validate
 from store import Store
 
 
@@ -13,6 +14,9 @@ class RevisionTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
+        host = patch.dict(os.environ, CODEX_HOME=folder.name, DELEG8R_HOST_CAPACITY="")
+        host.start()
+        self.addCleanup(host.stop)
         self.store = Store(Path(folder.name) / "state.db")
         self.addCleanup(self.store.db.close)
         self.thread = thread_key("codex", "session")
@@ -167,8 +171,76 @@ class RevisionTests(unittest.TestCase):
                                   step_id=name, status="running", agent_name=name, evidence=""))
         start("parser")
         self.assertEqual(start("syntax")["ready"], [])
+        key = dict(thread=self.thread, task_id=self.task["id"], revision=2)
         with self.assertRaisesRegex(ValueError, "ready"):
-            start("values")
+            call_tool(self.store, self.config, "codex", "handoff", dict(key, step_id="values"))
+        self.assertEqual(start("values")["ready"], [])
+        for name, expected in [("values", []), ("parser", ["tests"])]:
+            result = call_tool(self.store, self.config, "codex", "report",
+                               dict(key, step_id=name, status="done", agent_model="native", evidence="ok"))
+            self.assertEqual(result["ready"], expected)
+
+    def test_native_limits_and_dynamic_free_slots(self):
+        config = Path(os.environ["CODEX_HOME"]) / "config.toml"
+        config.write_text("[agents]\nmax_threads = 9\n")
+        self.assertEqual(native_capacity("codex"), 9)
+        self.assertEqual(native_capacity("claude"), 32)
+        with patch.dict(os.environ, DELEG8R_HOST_CAPACITY="7"):
+            self.assertEqual(native_capacity("codex"), 7)
+            self.assertEqual(native_capacity("claude"), 7)
+        config.write_text("invalid")
+        self.assertEqual(native_capacity("codex"), 32)
+        ids = ["w" + str(i) for i in range(12)]
+        steps = [dict(self.step, id=i, paths=[i]) for i in ids]
+        result = self.revise(host_capacity=8, proposal=dict(goal="Check", steps=steps, test_matrix=[]))
+        self.assertEqual(result["ready"], ids[:8])
+        def tool(name, **args):
+            return call_tool(self.store, self.config, "codex", name,
+                             dict(thread=self.thread, task_id=self.task["id"], revision=2, **args))
+        tool("report", step_id="w0", agent_name="one", status="running", evidence="")
+        self.assertEqual(tool("status", available_slots=2)["ready"], ids[1:3])
+        with self.assertRaisesRegex(ValueError, "ready"):
+            tool("handoff", available_slots=0, step_id="w1")
+        self.assertEqual(tool("status")["ready"], ids[1:8])
+        updated = self.revise(revision=2, host_capacity=3)
+        self.assertEqual(updated["revision"], 2)
+        self.assertEqual(tool("status")["ready"], ids[1:3])
+        self.assertEqual(tool("status")["reports"]["w0"]["status"], "running")
+
+    def test_32_workers_and_fan_in(self):
+        ids = ["w" + str(i) for i in range(32)]
+        steps = [dict(self.step, id=i, paths=[i]) for i in ids]
+        proposal = dict(goal="Check", steps=steps, test_matrix=[self.row])
+        result = call_tool(self.store, self.config, "codex", "plan", dict(
+            thread=self.thread, tier="focused", hypothesis="Gap", request="Cover",
+            findings=[dict(source="tests", observation="Gap")], proposal=proposal))
+        self.assertEqual(result["ready"], ids)
+        def tool(name, **args):
+            return call_tool(self.store, self.config, "codex", name,
+                             dict(thread=self.thread, task_id=result["task_id"], revision=1, **args))
+        with self.assertRaisesRegex(ValueError, "too many"):
+            tool("append", steps=[self.step])
+        for index, name in enumerate(ids):
+            report = tool("report", step_id=name, status="running", agent_name=name, evidence="")
+            self.assertEqual(report["ready"], ids[index+1:])
+            self.assertLessEqual(len(report["ready"]), REPORT_OUTPUT["properties"]["ready"]["maxItems"])
+        self.assertEqual(len(tool("status")["reports"]), 32)
+        steps[-1]["needs"] = ids[:-1]
+        self.revise(proposal=proposal)
+        with self.assertRaisesRegex(ValueError, "dependencies"):
+            call_tool(self.store, self.config, "codex", "report", dict(
+                thread=self.thread, task_id=self.task["id"], revision=2, step_id=ids[-1],
+                status="running", agent_name="late", evidence=""))
+
+    def test_late_report_cannot_bypass_implicit_path_dependencies(self):
+        self.dispatch()
+        args = dict(thread=self.thread, task_id=self.task["id"], revision=1)
+        steps = [dict(self.step, id="w" + str(i)) for i in range(31)]
+        result = call_tool(self.store, self.config, "codex", "append", dict(args, steps=steps))
+        self.assertEqual(result["ready"], [])
+        with self.assertRaisesRegex(ValueError, "dependencies"):
+            call_tool(self.store, self.config, "codex", "report", dict(
+                args, step_id="w30", status="running", agent_name="late", evidence=""))
 
     def test_append_during_work_and_after_review(self):
         import progress

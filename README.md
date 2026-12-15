@@ -174,7 +174,7 @@ When the coordinator already has the scope and checks, include `proposal` in the
 }
 ```
 
-Prefer one or two steps for small tasks. Use up to four for distinct workstreams. Findings are numbered from `f1` in order of first appearance, or use an empty finding for a task-wide check. A revision supplies the new steps and can send an empty `test_matrix` to retain previous checks. Use `retired_checks` only for superseded requirements. Invalid proposals fail locally and preserve the current revision. The normal path, dependency, dispatch and final verification checks still apply. Omit `proposal` for ambiguous scope, complex work, or a planner memory lookup. Use a plain continuation to keep current progress.
+Prefer one or two steps for small tasks. Use up to 32 for distinct workstreams. Findings are numbered from `f1` in order of first appearance, or use an empty finding for a task-wide check. A revision supplies the new steps and can send an empty `test_matrix` to retain previous checks. Use `retired_checks` only for superseded requirements. Invalid proposals fail locally and preserve the current revision. The normal path, dependency, dispatch and final verification checks still apply. Omit `proposal` for ambiguous scope, complex work, or a planner memory lookup. Use a plain continuation to keep current progress.
 
 The card identifies the model requested from the CLI for that revision or the coordinator that supplied the proposal. Include `coordinator_model` inside the proposal when known. Each worker reports its own `agent_model` separately. Never infer it from the planner or coordinator.
 
@@ -197,7 +197,7 @@ Each collection is optional. Supply at least one addition. Existing steps, resul
 
 The coordinator can post `integration` with `thread`, `task_id`, `revision` and `tests`. Each result has `check_ids`, `snapshot`, `evidence` and an outcome of `running`, `passed`, `failed` or `not_run`. Report the actual result before review. A new addition invalidates the previous final verdict. Repeated IDs and concurrent changes reject the entire append. Fetch `status` and retry only the missing items.
 
-Append accepts up to four steps, eight criteria and eight checks per call. Extended plans can contain up to 32 steps and 64 matrix rows. Report results in batches of up to eight. Concurrency limits still apply.
+Append accepts up to 32 steps, eight criteria and eight checks per call. Extended plans can contain up to 32 steps and 64 matrix rows. Report results in batches of up to eight. Concurrency limits still apply.
 
 ### Planner calls
 
@@ -205,7 +205,7 @@ The MCP runs locally. Uncached model triage can send up to 2,000 characters of t
 
 The MCP tool descriptions show the CLI and configured model names when the client lists tools. After changing models, refresh the tool list or use `setup` with `action="inspect"` to check the current settings. Model names alone do not verify the provider endpoint or grant permission to share repository data.
 
-Include known repository-relative files or directories in findings when permitted. For example, use `src/parser.py` or `tests`. Generated steps cannot use globs, line numbers, absolute paths or trailing slashes. Only reads can use `[]` or `.` for the whole repository. Both tiers allow up to four initial steps. Revisions inherit the current tier unless you pass a new one. Invalid scopes and oversized plans share one retry within the original tier, timeout and model budget. Both calls count towards usage. A failed retry leaves any existing revision intact.
+Include known repository-relative files or directories in findings when permitted. For example, use `src/parser.py` or `tests`. Generated steps cannot use globs, line numbers, absolute paths or trailing slashes. Only reads can use `[]` or `.` for the whole repository. Both tiers allow up to 32 initial steps. Revisions inherit the current tier unless you pass a new one. Invalid scopes and oversized plans share one retry within the original tier, timeout and model budget. Both calls count towards usage. A failed retry leaves any existing revision intact.
 
 ## Automatic client and project setup
 
@@ -293,7 +293,19 @@ To control overhead, add an optional `limits` object beside `triage`, `focused` 
 
 Calls and tokens default to unlimited. They cover deleg8r model attempts per client and thread, including failures. Set either to zero to disable new model calls. `thread_remaining` shows configured balances even on task queries. Token limits check measured usage before each call. A final call can exceed the threshold. An in-flight or unmeasured call leaves the token balance unknown and stops further model calls while that limit applies. The host can continue locally. Complex review still requires its model call. These controls cannot enforce provider account quotas or native worker spending.
 
-`parallel` limits running steps per task (1–4, automatic default 4). Ultracode can run four independent workers on a focused plan without a tier change. Explicit client, project and model configuration limits still apply. Dispatch only the returned `ready` IDs and report each as running. Match the suggested `role` to an available native agent. Read steps use an explorer or reviewer, test-only writes use a test writer, and other writes use an implementer. The host controls dispatch and permissions. A role never expands path scope.
+### Native worker capacity
+
+Deleg8r schedules up to 32 independent steps per task. Keep small tasks small. The lowest of the following limits controls dispatch.
+
+- Client, project and model settings can each set `parallel` from 1 to 32.
+- Both clients can set `DELEG8R_HOST_CAPACITY` in the MCP server environment. On Python 3.11 and newer, Deleg8r also reads Codex's `[agents].max_threads` from `$CODEX_HOME/config.toml` or `~/.codex/config.toml` when present.
+- Pass `host_capacity` to `plan` or `revise` for a known task capacity, including running workers. A plain continuation can update this limit without restarting workers.
+
+Check the native host before spawning. The MCP connection does not provide a live worker count. With no known limits, `ready` lists up to 32 eligible IDs. Pass the current free count as `available_slots` (0–32) to `status` and `handoff` to narrow each call. For example, with a six-worker limit, four running steps and one free native slot, `available_slots: 1` returns at most one ID. Handoff does not reserve a slot.
+
+Dispatch only ready IDs and report each worker running immediately. If a worker has already started, report it with its real `agent_name` even when dispatch is full. Deleg8r counts it against capacity and waits for room before offering more work. Revision, identity, dependency and file overlap checks still apply.
+
+Match the suggested `role` to an available native agent. Read steps use an explorer or reviewer, test-only writes use a test writer, and other writes use an implementer. The host controls dispatch and permissions. A role never expands path scope.
 
 ## Coordinator and workers
 

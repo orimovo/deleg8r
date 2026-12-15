@@ -14,9 +14,9 @@ import uuid
 from pathlib import Path
 
 if __package__:
-    from .models import measured_tokens, valid_worker_model
+    from .models import MAX_STEPS, measured_tokens, valid_worker_model
 else:
-    from models import measured_tokens, valid_worker_model
+    from models import MAX_STEPS, measured_tokens, valid_worker_model
 
 
 SCHEMA = """
@@ -281,9 +281,11 @@ def revision_changes(previous, plan, rerun):
     return changes, retained
 
 
-def ready_steps(task, parallel):
+def ready_steps(task, parallel, available_slots=MAX_STEPS):
     reports = task["reports"]
-    slots = max(0, parallel - sum(r["status"] == "running" for r in reports.values()))
+    capacity = min(parallel, task["plan"].get("host_capacity", MAX_STEPS))
+    running = sum(r["status"] == "running" for r in reports.values())
+    slots = min(available_slots, max(0, capacity - running))
     return [
         step["id"] for step in task["plan"]["steps"]
         if step["id"] not in reports and all(
@@ -928,13 +930,18 @@ class Store:
             self.record_activity("plan", client, tier, task_id=task_id, revision=1)
         return self.get_task(thread, client, task_id)
 
-    def reuse_plan(self, previous, turn):
+    def reuse_plan(self, previous, turn, capacity=None):
         thread, client, task_id = previous["thread"], previous["client"], previous["id"]
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             task = self.get_task(thread, client, task_id)
             if task["generation"] != previous["generation"]:
                 raise ValueError("Progress changed during replanning. Fetch status and retry.")
+            if capacity is not None and capacity != task["plan"].get("host_capacity"):
+                task["plan"]["host_capacity"] = capacity
+                self.db.execute("UPDATE tasks SET plan=?,generation=generation+1 WHERE id=?",
+                                (json.dumps(task["plan"]), task_id))
+                task["generation"] += 1
             self.bind_prompt_task(thread, turn, task_id)
             self.link_prompt(thread, client, turn, task_id, None)
             return task
@@ -1011,7 +1018,7 @@ class Store:
                 task["generation"] += 1
             return task
 
-    def report(self, thread, client, task_id, revision, step_id, status, evidence, tests=(), agent_name=None, usage=None, parallel=4, *, usage_only=False, changed_paths=None, agent_model=None):
+    def report(self, thread, client, task_id, revision, step_id, status, evidence, tests=(), agent_name=None, usage=None, parallel=MAX_STEPS, *, usage_only=False, changed_paths=None, agent_model=None):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             task = self.get_task(thread, client, task_id)
@@ -1039,7 +1046,9 @@ class Store:
                 update = previous.copy()
             requires_dispatch = task["plan"].get("requires_dispatch")
             if requires_dispatch:
-                if not previous and step_id not in ready_steps(task, parallel):
+                # A named worker may already have started before the host reported it.
+                # Capacity gates handoff. Dependencies still gate every running report below.
+                if not previous and status != "running" and step_id not in ready_steps(task, parallel):
                     raise ValueError("Dispatch only a ready step")
                 if status == "blocked" and not evidence.strip():
                     raise ValueError("Explain why the worker is blocked")
@@ -1073,7 +1082,7 @@ class Store:
             elif status == "done" and requires_dispatch:
                 raise ValueError("Ask the worker for its runtime agent_model before reporting done. "
                                  "If unavailable, report blocked with a reason.")
-            if status == "running" and previous.get("status") != "running":
+            if status == "running" and not agent_name and previous.get("status") != "running":
                 check_worker_capacity(reports, parallel)
             if usage is not None:
                 usage = merge_worker_usage(previous.get("usage", {}), usage)
