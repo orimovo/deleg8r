@@ -87,6 +87,24 @@ class InstallTest(unittest.TestCase):
     def install(self, *flags):
         return self.run_command("sh", "-s", "--", *flags, input=(SOURCE / "install.sh").read_text())
 
+    def test_upgrade_claude_dispatch_matcher(self):
+        from installer import hook_settings
+        path = self.state / "settings.json"
+        path.parent.mkdir()
+        data, _, _ = hook_settings(path, self.launcher, "claude", True)
+        old = data["hooks"]["PreToolUse"][0]
+        old["matcher"] = "^(Edit|Write|MultiEdit|NotebookEdit|apply_patch)$"
+        other = {"type": "command", "command": "true"}
+        old["hooks"].append(other)
+        path.write_text(json.dumps(data))
+        updated, _, changed = hook_settings(path, self.launcher, "claude", True)
+        self.assertTrue(changed)
+        legacy, current = updated["hooks"]["PreToolUse"]
+        self.assertEqual(legacy, dict(old, hooks=[other]))
+        self.assertRegex("Agent", current["matcher"])
+        path.write_text(json.dumps(updated))
+        self.assertFalse(hook_settings(path, self.launcher, "claude", True)[2])
+
     def test_standard_reports_and_plain_output(self):
         result = self.install("--no-setup", "--yes")
         self.assertIn("--add-path", result.stdout)

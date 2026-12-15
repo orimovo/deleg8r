@@ -260,6 +260,14 @@ def hook_settings(path, launcher, client, install=None):
                 continue
             hooks = entry["hooks"]
             others = [hook for hook in hooks if not isinstance(hook, dict) or hook.get("command") != command]
+            if (client == "claude" and event == "PreToolUse" and install is True
+                    and entry.get("matcher") == "^(Edit|Write|MultiEdit|NotebookEdit|apply_patch)$"
+                    and len(others) != len(hooks)):
+                # Only move our own hook. Preserve the original scope of other commands.
+                if others:
+                    retained.append({**entry, "hooks": others})
+                changed = True
+                continue
             installed = installed or len(others) != len(hooks)
             if len(others) == len(hooks) or install is not False:
                 retained.append(entry)
@@ -267,8 +275,8 @@ def hook_settings(path, launcher, client, install=None):
                 retained.append({**entry, "hooks": others})
         if installed:
             present.append(event)
-        if install is True and not installed:
-            events[event] = [*entries, group]
+        if install is True and (not installed or retained != entries):
+            events[event] = retained if installed else [*retained, group]
             changed = True
         if install is False and installed:
             if retained:
