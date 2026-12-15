@@ -7,7 +7,7 @@
 *{box-sizing:border-box}
 body{margin:0;background:#f5f6fa;color:#21243a;font:14px/1.55 system-ui,sans-serif}
 [hidden]{display:none!important}
-button,input{font:inherit;color:inherit;border-radius:8px;padding:10px 12px;border:1px solid #dce0ea;background:white}
+button,input,select{font:inherit;color:inherit;border-radius:8px;padding:10px 12px;border:1px solid #dce0ea;background:white}
 button{cursor:pointer}
 button:hover{border-color:#6960da}
 :focus-visible{outline:3px solid #9189ff}
@@ -42,7 +42,7 @@ code{font-size:12px;border-radius:5px;padding:2px 6px}
 [data-mode=card] #layout{display:block;min-height:0}
 :root{color-scheme:light dark;--surface:var(--color-background-primary,light-dark(#fff,#202124));--ink:var(--color-text-primary,light-dark(#21243a,#eeeef1));--muted:var(--color-text-secondary,light-dark(#5d6175,#b4b6c1));--line:var(--color-border-secondary,light-dark(#dfe2ed,#404149));--accent:var(--color-text-info,light-dark(#4735b8,#aea6ff));--good:var(--color-text-success,light-dark(#14664a,#78d9b0));--bad:var(--color-text-danger,light-dark(#a8321a,#ffa08b));--warn:var(--color-text-warning,light-dark(#85540a,#f0c36d));--soft:color-mix(in srgb,var(--ink) 6%,transparent)}
 body{color:var(--ink);background:light-dark(#f5f6fa,#17181b);font-family:var(--font-sans,system-ui,sans-serif)}
-header,button,input,#detail{background:var(--surface);border-color:var(--line)}
+header,button,input,select,#detail{background:var(--surface);border-color:var(--line)}
 small,.sub{color:var(--muted);font-size:12px}
 code{background:var(--soft);color:var(--muted)}
 #feed{--tone:var(--good);color:var(--tone)}
@@ -160,6 +160,13 @@ header{padding:12px}
 main{padding:16px}
 }
 @media(prefers-reduced-motion:reduce){*,:before{animation:none!important;transition:none!important}}
+.views,.recent{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;font-size:12px}
+.views label{display:flex;gap:6px;align-items:center;color:var(--muted)}
+.views select,.recent button{padding:5px 8px;color:var(--ink);cursor:pointer;max-width:100%}
+.views input{width:auto;margin:0;accent-color:var(--accent)}
+.recent{gap:6px}
+.recent button{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.timeline>.label{margin:0 0 8px;color:var(--muted)}
 </style>
 <header data-mode="web"><span class="logo">8</span><strong>deleg8r</strong><span class="sub">/ Plans</span><span role="status" id="feed">Connecting…</span></header>
 <div id="loading" role="status"><i aria-hidden="true"></i><div><b>Loading plan…</b><small></small></div></div>
@@ -435,14 +442,81 @@ function stepRow(parent, task, step, before) {
   who(head,task,step);
   toggle(box,head,'step/'+step.id,target=>stepDetails(target,task,step));
 }
+const view = {order:'Plan', group:'None', hide:false};
+function stepGroups(task, options) {
+  const groups = new Map();
+  const steps = task.steps.filter(step=>!options.hide || statusOf(task,step)!=='done');
+  if (options.order==='Live') {
+    const rank = {running:0,blocked:1,pending:2,done:3};
+    steps.sort((a,b)=>rank[statusOf(task,a)]-rank[statusOf(task,b)]);
+  }
+  for (const step of steps) {
+    const key = options.group==='Agent' ? task.reports[step.id]?.agent_name || 'Unassigned'
+      : options.group==='Status' ? WORDS[statusOf(task,step)] : '';
+    if (!groups.has(key)) groups.set(key,[]);
+    groups.get(key).push(step);
+  }
+  return groups;
+}
+function recentChanges(task, steps) {
+  return steps.flatMap(step=>(task.events?.[step.id]||[]).map(event=>({step,event})))
+    .sort((a,b)=>b.event.at-a.event.at).slice(0,5);
+}
 function timeline(task, before) {
+  const bar = element(main,'div',null,'views');
+  function choice(title,key,values) {
+    const select = element(element(bar,'label',title),'select');
+    select.dataset.key = key;
+    for (const value of values) element(select,'option',value);
+    select.value = view[key];
+    select.onchange = ()=>{ view[key]=select.value; draw(task,true); };
+  }
+  choice('View','order',['Plan','Live']);
+  choice('Group by','group',['None','Status','Agent']);
+  const label = element(bar,'label');
+  const hide = element(label,'input');
+  hide.type = 'checkbox';
+  hide.dataset.key = 'hide';
+  hide.checked = view.hide;
+  hide.onchange = ()=>{ view.hide=hide.checked; draw(task,true); };
+  element(label,'span','Hide completed');
+
+  const groups = stepGroups(task,view);
+  const visible = Array.from(groups.values()).flat();
+  if (!visible.length) {
+    element(main,'small',task.steps.length?'All steps completed':'No steps yet');
+    return;
+  }
+  if (picked?.startsWith('step/') && !visible.some(s=>'step/'+s.id===picked))
+    picked = 'step/'+visible[0].id;
+  if (view.order==='Live') {
+    const recent = element(main,'div',null,'recent');
+    element(recent,'small','Recent changes');
+    const changes = recentChanges(task,visible);
+    if (!changes.length) element(recent,'small','No updates yet');
+    for (const {step,event} of changes) {
+      const button = element(recent,'button',step.id+' · '+WORDS[event.status]+' · '+clockTime(event.at));
+      button.dataset.key = 'event/'+step.id+'/'+event.at;
+      button.title = [event.agent,stamp(event.at)].filter(Boolean).join(' · ');
+      button.onclick = ()=>{
+        const target = Array.from(main.querySelectorAll('button.head')).find(n=>n.dataset.key==='step/'+step.id);
+        if (target.getAttribute('aria-expanded')!=='true') target.click();
+        target.focus({preventScroll:true});
+        target.scrollIntoView({block:'nearest'});
+      };
+    }
+  }
+  for (const [name,steps] of groups) stepList(task,before,name,steps);
+}
+function stepList(task,before,name,steps) {
   const list = element(main,'div',null,'timeline');
+  if (name) element(list,'h2',name+' · '+steps.length,'label');
   const over = step => statusOf(task,step)==='done' && !outstanding(task,step);
-  for (let i=0; i<task.steps.length;) {
+  for (let i=0; i<steps.length;) {
     let j = i;
-    while (card && j<task.steps.length && over(task.steps[j])) j++;
+    while (card && view.order==='Plan' && j<steps.length && over(steps[j])) j++;
     if (j-i>1) {
-      const group = task.steps.slice(i,j), row = element(list,'div',null,'step done');
+      const group = steps.slice(i,j), row = element(list,'div',null,'step done');
       const rail = element(row,'div',null,'rail');
       icon(element(rail,'span',null,'dot'),'done',16);
       element(rail,'i');
@@ -459,7 +533,7 @@ function timeline(task, before) {
       i = j;
       continue;
     }
-    const step = task.steps[i++];
+    const step = steps[i++];
     if (statusOf(task,step)==='pending' && step.needs?.some(id=>task.reports[id]?.status!=='done')) {
       const next = element(list,'div',null,'next');
       icon(next,'after',13);
@@ -630,7 +704,7 @@ function draw(task, force=false) {
     }
   }
   element(main,'small','Task '+task.id+' · started '+stamp(task.started));
-  if (focus) Array.from(layout.querySelectorAll('button[data-key]')).find(n=>n.dataset.key===focus)?.focus({preventScroll:true});
+  if (focus) Array.from(layout.querySelectorAll('button[data-key],.views [data-key]')).find(n=>n.dataset.key===focus)?.focus({preventScroll:true});
 }
 function list() {
   const query = $('aside input').value.trim().toLowerCase();

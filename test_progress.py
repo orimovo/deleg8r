@@ -83,6 +83,57 @@ class PlanTests(unittest.TestCase):
                 stream = json.dumps(data) if client == "claude" else "\n".join(map(json.dumps, data))
                 self.assertEqual(worker_measurement(client, io.StringIO(stream)), (counts, None))
 
+    @unittest.skipUnless(shutil.which("node"), "Node required for plan views")
+    def test_step_views(self):
+        script = progress.page().split("<script>")[1].split("</script>")[0]
+        helpers = (script[script.index("const WORDS"):script.index("const isMainSession")] +
+                   script[script.index("const view ="):script.index("function timeline")])
+        checks = """
+            const assert = require('node:assert/strict');
+            const task = {steps:['a','b','c','d'].map(id=>({id})), reports:{
+              a:{status:'done'}, c:{status:'blocked',agent_name:'Sam'}, d:{status:'running',agent_name:'Sam'}
+            },events:{a:[{at:5}], d:[{at:3},{at:4}], c:[{at:2}]}};
+            const ids = opts=>Array.from(stepGroups(task,opts).values()).flat().map(s=>s.id);
+            assert.deepEqual(ids(view),['a','b','c','d']);
+            const live = {order:'Live',hide:true,group:'Status'};
+            assert.deepEqual(ids(live),['d','c','b']);
+            const groups = stepGroups(task,{...live,group:'Agent'});
+            assert.deepEqual([...groups.keys()],['Sam','Unassigned']);
+            assert.deepEqual(recentChanges(task,[...groups.values()].flat()).map(x=>x.event.at),[4,3,2]);
+            task.reports.d.status='done';
+            assert.deepEqual(ids(live),['c','b']);
+            assert.deepEqual(ids(view),['a','b','c','d']);
+        """
+        subprocess.run(["node","-"], input=helpers+checks, text=True, check=True, timeout=5)
+
+    def test_codex_model_and_effort(self):
+        from delegate import thread_key
+        from store import codex_runtime
+        from datetime import datetime, timezone
+        session = "12345678-1234-1234-1234-123456789abc"
+        thread = thread_key("codex", session)
+        now = datetime.now(timezone.utc)
+        with patch.dict(os.environ, CODEX_HOME=str(self.path.parent), DELEG8R_TRANSCRIPTS="1"):
+            root = self.path.parent / "sessions" / now.strftime("%Y/%m/%d")
+            root.mkdir(parents=True)
+            def write(name, meta, model):
+                rows = [dict(type="session_meta", payload=meta, timestamp=now.isoformat()),
+                        dict(type="turn_context", payload=dict(turn_id="current", model=model, effort="medium"))]
+                (root / ("rollout-"+name+".jsonl")).write_text("".join(json.dumps(row)+"\n" for row in rows))
+            write(session, dict(id=session), "gpt-6.3-astra")
+            write("child", dict(id="child", parent_thread_id=session, agent_path="/root/a"), "gpt-6.1-sol")
+            self.assertIsNone(codex_runtime(thread, "wrong"))
+            with patch.dict(os.environ, DELEG8R_TRANSCRIPTS="0"):
+                self.assertIsNone(codex_runtime(thread, "current"))
+            runtime = codex_runtime(thread, "current")
+            self.assertEqual(runtime, "gpt-6.3-astra (medium)")
+            for agent, expected in [("Local Codex",runtime),("/root/a","gpt-6.1-sol (medium)")]:
+                plan = dict(self.plan, coordinator_runtime=runtime)
+                key = self.store.create_task(thread, "codex", "focused", plan)["id"]
+                for state in ("running","done"):
+                    task = self.store.report(thread,"codex",key,1,"sync",state,"ok",agent_name=agent,agent_model="GPT-6")
+                    self.assertEqual(task["reports"]["sync"]["agent_model"], expected)
+
     def test_running_icons_animate_in_both_views(self):
         for embedded in (True, False):
             css = progress.page(embedded).split("</style>")[0]

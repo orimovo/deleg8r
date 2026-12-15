@@ -40,6 +40,9 @@ The workflow runs on pushes to `main` and checks GitHub for a merged PR into `ma
 
 ## Follow a live plan
 
+In the MCP card or browser dashboard, **Plan** keeps the original step order. **Live** puts running steps first and shows the five most recent events for visible steps. Select an event to open that step. **Group by** organises steps by status or agent. **Hide completed** keeps waiting, running and blocked steps visible. The choices survive refreshes within the open view. Totals and checks always cover the whole plan.
+
+
 Run `deleg8r web` to open the local dashboard. It shows the latest plan and lets you search older tasks by goal, ID or client. Select a task to get a link to that plan. Keep the process running while you use it. Ctrl+C stops it.
 
 ```sh
@@ -335,6 +338,10 @@ If dispatch fails or neither source identifies the model, report `blocked` with 
 | `append` | Add unchecked steps, criteria or checks without calling the planner or starting a new revision. |
 | `integration` | The host posts running checks and results while working. |
 | `review` | The host bundles final integration evidence and any final test results. The server checks finished steps and current passing results for all required rows locally. It asks the selected model for additional review on complex tasks after those checks pass. |
+
+After upgrading, run `deleg8r hook claude` and restart Claude Code to extend the existing edit hook to Agent and Task launches. On focused and complex routes, Claude must register a plan for the turn before launching a worker. Record the worker as running after launch.
+
+Codex coordinators and workers should report the exact model ID and reasoning effort. For example, `gpt-6.3-astra (medium)`. Deleg8r can recover these from the local rollout for the matching coordinator turn or a uniquely matched worker launch. Set `DELEG8R_TRANSCRIPTS=0` to disable local transcript lookups.
 
 The native host dispatches workers and relays progress. The configured edit hooks gate common native file-edit tools in the routed chat until a valid plan for the turn has a named dispatch or documented blocker. Other execution surfaces, including shell commands and changes in worker sessions with a separate identity, may still be available under the host's permissions. The hook is a workflow checkpoint. Keep scouts read-only and use your host's permission settings for enforcement across execution surfaces.
 

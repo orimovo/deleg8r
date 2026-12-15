@@ -111,6 +111,11 @@ class DelegationFlow(unittest.TestCase):
         self.assertEqual(run_hook({**edit, "tool_name": "Read", "turn_id": turn}), {})
         self.assertEqual(run_hook({**edit, "turn_id": turn})["hookSpecificOutput"]["permissionDecision"], "deny")
 
+        if client == "claude":
+            for tool_name in ("Agent", "Task"):
+                self.assertRegex(tool_name, hooks["PreToolUse"][0]["matcher"])
+                denied = run_hook({**edit, "tool_name": tool_name})
+                self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
         with subprocess.Popen(
             [server_config["command"], *server_config["args"]], env=env, text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -193,6 +198,8 @@ class DelegationFlow(unittest.TestCase):
         self.assertIn("error", tool("plan", **{**plan_input, "findings": []}))
         self.assertTrue(run_hook({**edit, "turn_id": turn}))
         plan = tool("plan", **plan_input)
+        if client == "claude":
+            self.assertEqual(run_hook({**edit, "tool_name": "Agent"}), {})
         self.assertEqual(plan["ready"], ["fix"])
         self.assertEqual(plan["plan"]["steps"][0]["agent"], "test-dev")
         data = json.loads(log.read_text().splitlines()[-1])["data"]

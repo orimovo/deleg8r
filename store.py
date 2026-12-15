@@ -348,6 +348,66 @@ def transcript_candidates(client, thread, windows):
                 yield path, names, parent, session
 
 
+def runtime_label(payload):
+    model, effort = payload.get("model"), payload.get("effort")
+    if not valid_worker_model(model, id_only=True):
+        return None
+    if isinstance(effort, str) and re.fullmatch("[a-z]{1,16}", effort):
+        label = f"{model} ({effort})"
+        if valid_worker_model(label):
+            return label
+    return model
+
+
+def codex_runtime(thread, turn):
+    """Match the coordinator by hashed session ID and exact turn, including resumed chats."""
+    if not turn or os.environ.get("DELEG8R_TRANSCRIPTS") == "0":
+        return None
+    root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    for path in root.glob("*/*/*/rollout-*.jsonl"):
+        session = path.stem[-36:]
+        if hashlib.sha256(f"codex\0{session}".encode()).hexdigest()[:32] != thread:
+            continue
+        with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+            if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+                continue
+            with path.open("rb") as stream:
+                first = json.loads(stream.readline(1024 * 1024))
+                if first.get("type") != "session_meta" or first.get("payload", {}).get("id") != session:
+                    continue
+                for line in stream:
+                    if b'"turn_context"' not in line:
+                        continue
+                    event = json.loads(line)
+                    payload = event.get("payload", {})
+                    if event.get("type") == "turn_context" and payload.get("turn_id") == turn:
+                        return runtime_label(payload)
+    return None
+
+
+def codex_worker_runtime(thread, name, started):
+    """Use only an unambiguous new child of this thread, never its parent's model."""
+    if not name or os.environ.get("DELEG8R_TRANSCRIPTS") == "0" or not re.fullmatch("[0-9a-f]{32}", thread):
+        return None
+    hits = []
+    for path, names, _, session in transcript_candidates("codex", thread, [(started, started)]):
+        if name not in (*names, session):
+            continue
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            with path.open("rb") as stream:
+                first = json.loads(stream.readline(1024 * 1024))
+                created = datetime.fromisoformat(first["timestamp"].replace("Z", "+00:00")).timestamp()
+                if not started - 300 <= created <= started + 5:
+                    continue
+                for line in stream:
+                    if b'"turn_context"' in line:
+                        event = json.loads(line)
+                        if event.get("type") == "turn_context":
+                            hits.append(runtime_label(event["payload"]))
+                            break
+    return hits[0] if len(hits) == 1 else None
+
+
 def transcript_measurement(client, path, parent, session):
     # Codex emits cumulative counters. Claude can stream the same message ID repeatedly.
     messages, models = {}, set()
@@ -365,7 +425,7 @@ def transcript_measurement(client, path, parent, session):
             if client == "codex":
                 payload = event.get("payload", {})
                 if event.get("type") == "turn_context":
-                    models.add(payload.get("model"))
+                    models.add(runtime_label(payload))
                 if event.get("type") == "event_msg" and payload.get("type") == "token_count":
                     counts = (payload.get("info") or {}).get("total_token_usage")
                     if counts:
@@ -894,6 +954,12 @@ class Store:
                 (task_id, thread, turn),
             )
 
+    def dispatch_requires_plan(self, thread):
+        # A worker must launch before its running report can be recorded.
+        return self.db.execute(
+            "SELECT 1 FROM prompt_gates WHERE thread=? AND task_id IS NULL", (thread,)
+        ).fetchone() is not None
+
     def edit_requires_plan(self, thread, turn):
         row = self.db.execute(
             """SELECT g.turn, t.plan, t.reports FROM prompt_gates g
@@ -1019,6 +1085,9 @@ class Store:
             return task
 
     def report(self, thread, client, task_id, revision, step_id, status, evidence, tests=(), agent_name=None, usage=None, parallel=MAX_STEPS, *, usage_only=False, changed_paths=None, agent_model=None):
+        runtime = None
+        if client == "codex" and agent_name and agent_name != "Local Codex" and status == "running" and not usage_only:
+            runtime = codex_worker_runtime(thread, agent_name, time.time())
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             task = self.get_task(thread, client, task_id)
@@ -1066,6 +1135,16 @@ class Store:
             if agent_name:
                 update["agent_name"] = agent_name
             stored_model = previous.get("agent_model")
+            if client == "codex" and agent_name == "Local Codex" and task["plan"].get("coordinator_runtime"):
+                runtime = task["plan"]["coordinator_runtime"]
+            if runtime and not stored_model:
+                agent_model = runtime
+            elif client == "codex" and stored_model and isinstance(agent_model, str):
+                # A host may repeat the shorter launch label when signing off.
+                supplied = agent_model.strip().lower()
+                exact = stored_model.lower().split(" (", 1)[0]
+                if supplied == exact or (supplied == "gpt-6" and exact.startswith(("gpt-6.", "gpt-6-"))):
+                    agent_model = stored_model
             # Older running reports may contain placeholders. Allow the worker to correct them.
             if requires_dispatch and not valid_worker_model(stored_model):
                 stored_model = None
