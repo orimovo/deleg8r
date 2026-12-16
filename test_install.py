@@ -87,6 +87,56 @@ class InstallTest(unittest.TestCase):
     def install(self, *flags):
         return self.run_command("sh", "-s", "--", *flags, input=(SOURCE / "install.sh").read_text())
 
+    def test_chat_controls(self):
+        self.install("--no-setup")
+        self.env.update(CODEX_THREAD_ID="same", CLAUDE_CODE_SESSION_ID="same", DELEG8R_CHAT="other")
+
+        def toggle(client, action):
+            return self.run_command(self.launcher, "toggle", "--client", client, action).stdout
+
+        self.assertIn("is off", toggle("codex", "off"))
+        self.assertIn("is on", toggle("claude", "status"))
+        self.env["CODEX_THREAD_ID"] = "next"
+        self.assertIn("is on", toggle("codex", "status"))
+        self.env["CODEX_THREAD_ID"] = "same"
+        self.assertIn("is off", toggle("codex", "status"))
+        self.assertIn("is on", toggle("codex", "on"))
+        del self.env["CODEX_THREAD_ID"]
+        result = self.run_command(self.launcher, "toggle", "--client", "codex", "off", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("CODEX_THREAD_ID", result.stderr)
+
+    @unittest.skipUnless(shutil.which("claude") and shutil.which("codex"), "needs both real client CLIs")
+    def test_chat_skill_ownership(self):
+        custom = self.codex / "skills/deleg8r-off/SKILL.md"
+        custom.parent.mkdir(parents=True)
+        custom.write_text("my skill")
+        self.install()
+        self.run_command(self.launcher, "hook")
+        self.assertEqual(custom.read_text(), "my skill")
+        self.env.update(CODEX_THREAD_ID="codex-chat", CLAUDE_SESSION_ID="claude-chat")
+        for home in (self.codex, self.claude):
+            for action in ("off", "status", "on"):
+                skill = home / f"skills/deleg8r-{action}/SKILL.md"
+                if skill == custom:
+                    continue
+                body = skill.read_text()
+                if home == self.codex:
+                    self.assertIn("allow_implicit_invocation: false", (skill.parent / "agents/openai.yaml").read_text())
+                else:
+                    self.assertIn("disable-model-invocation: true", body)
+                command = body.split("```sh\n")[1].split("\n")[0]
+                expected = "off" if home == self.claude and action != "on" else "on"
+                self.assertIn(f"is {expected}", self.run_command("sh", "-c", command).stdout)
+        edited = self.claude / "skills/deleg8r-off/SKILL.md"
+        edited.write_text("edited")
+        self.run_command(self.launcher, "unhook")
+        self.assertEqual(custom.read_text(), "my skill")
+        self.assertEqual(edited.read_text(), "edited")
+        for home in (self.codex, self.claude):
+            self.assertFalse((home / "skills/deleg8r-on").exists())
+            self.assertFalse((home / "skills/deleg8r-status").exists())
+
     def test_upgrade_claude_dispatch_matcher(self):
         from installer import hook_settings
         path = self.state / "settings.json"

@@ -180,6 +180,9 @@ CREATE TABLE IF NOT EXISTS review_versions (
     review_id INTEGER PRIMARY KEY,
     generation INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS disabled_threads (
+    thread TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS prompt_gates (
     thread TEXT PRIMARY KEY,
     turn TEXT NOT NULL,
@@ -925,11 +928,25 @@ class Store:
             ).fetchall()
         return task, prompts, calls
 
+    def is_enabled(self, thread):
+        return self.db.execute("SELECT 1 FROM disabled_threads WHERE thread=?", (thread,)).fetchone() is None
+
+    def set_enabled(self, thread, enabled):
+        with self.db:
+            if enabled:
+                self.db.execute("DELETE FROM disabled_threads WHERE thread=?", (thread,))
+            else:
+                self.db.execute("INSERT OR IGNORE INTO disabled_threads VALUES (?)", (thread,))
+                self.db.execute("DELETE FROM prompt_gates WHERE thread=?", (thread,))
+
     def set_prompt_gate(self, thread, turn, required, *, client, route, skipped=None):
         with self.db:
             if required:
                 self.db.execute(
-                    "INSERT OR IGNORE INTO prompt_gates VALUES (?,?,NULL)", (thread, turn),
+                    # A slower classifier can finish after this chat was switched off.
+                    """INSERT OR IGNORE INTO prompt_gates SELECT ?,?,NULL
+                       WHERE NOT EXISTS (SELECT 1 FROM disabled_threads WHERE thread=?)""",
+                    (thread, turn, thread),
                 )
                 self.db.execute(
                     "UPDATE prompt_gates SET turn=?,task_id=NULL WHERE thread=? AND turn<>?",

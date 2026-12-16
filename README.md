@@ -17,7 +17,7 @@ Run `deleg8r` in a terminal to open the full-screen menu. Use the arrow keys or 
 curl -fsSL https://raw.githubusercontent.com/orimovo/deleg8r/latest/install.sh | sh
 ```
 
-This installs `deleg8r` to `${XDG_BIN_HOME:-$HOME/.local/bin}` and configures user-level MCP and hooks for detected Claude Code and Codex clients. When the launcher directory is missing from PATH, interactive installs offer to update your shell startup files. The default leaves them alone, including with `--yes`. For a piped installation, use `sh -s -- --add-path` to opt in, or run `~/.local/bin/deleg8r update --add-path` later. Open a new terminal after the change.
+This installs `deleg8r` to `${XDG_BIN_HOME:-$HOME/.local/bin}` and configures user-level MCP, hooks and chat controls for detected Claude Code and Codex clients. When the launcher directory is missing from PATH, interactive installs offer to update your shell startup files. The default leaves them alone, including with `--yes`. For a piped installation, use `sh -s -- --add-path` to opt in, or run `~/.local/bin/deleg8r update --add-path` later. Open a new terminal after the change.
 
 The installer downloads a source archive and checks versioned Python commands when `python3` is unavailable or too old. Restart the clients. Review and trust the new Codex hooks in `/hooks` or the desktop hook settings.
 
@@ -31,6 +31,20 @@ deleg8r version
 The installer and `deleg8r update` resolve the lightweight `latest` tag once and download the archive by commit SHA. Before running the downloaded Python code, the bootstrap checks each file against the Git blob checksum in the pinned tree. It checks GitHub’s verification result for signed commits and warns when the commit is unsigned. A missing or invalid tag, failed signature verification or checksum mismatch stops the update. Custom mirrors must also supply Git commit and tree metadata through `DELEG8R_COMMIT_BASE` and `DELEG8R_TREE_BASE`. Older launchers use their existing updater once to pick up the tag-aware installer, then follow `latest` on subsequent updates. Your database, model overrides, and client settings stay in place. Installed MCP servers check the active release between requests. An in-flight call finishes once, then the next call loads the updated handlers, model settings and database code. A failed reload keeps the previous handler active and retries on the next call. Hosts that support tool list changes receive a refresh notification. Reconnect once when upgrading from a release without live reload. Manual source checkouts still need a restart. If you need to run the update before opening a new terminal, use `~/.local/bin/deleg8r update`.
 
 Install files and SQLite state are stored in `${XDG_DATA_HOME:-$HOME/.local/share}/deleg8r`. You can place your own `models.json` there to override the bundled model and timeout settings.
+
+### Turn Deleg8r off or on in one chat
+
+After `deleg8r update`, run `deleg8r hook` once to install the new skills, then restart the client. A fresh install includes them automatically.
+
+| Action | Claude Code | Codex |
+| --- | --- | --- |
+| Pause automatic delegation | `/deleg8r-off` | Open `/skills` and select `deleg8r-off` |
+| Resume automatic delegation | `/deleg8r-on` | Open `/skills` and select `deleg8r-on` |
+| Check the current setting | `/deleg8r-status` | Open `/skills` and select `deleg8r-status` |
+
+In Codex you can also type `$deleg8r-off`, `$deleg8r-on` or `$deleg8r-status`. If the prompt hook does not confirm the change, the skill runs a local command. Approve it if prompted. Chats start with Deleg8r on. The setting persists when you resume the same chat. Turning it off leaves other chats, running workers, stored plans and the MCP server alone.
+
+The fallback uses `deleg8r toggle --client codex off` (or `claude`, with `on` or `status` as needed). This requires the active client's `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`. It never falls back to another chat. The controls use the installed database. `deleg8r unhook` removes unchanged skills from this installation and preserves custom skills.
 
 ### Publishing versions
 

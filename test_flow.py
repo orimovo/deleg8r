@@ -15,7 +15,7 @@ import unittest
 
 from unittest.mock import patch
 
-from delegate import apply_plan_rules, call_tool, dispatch, portable_profile, prompt_hook, thread_key
+from delegate import apply_plan_rules, call_tool, dispatch, portable_profile, pre_tool_hook, prompt_hook, thread_key
 from models import PLAN, validate, worker_measurement
 from store import Store
 
@@ -305,6 +305,49 @@ class RoutingTests(unittest.TestCase):
     def classify(*args, on_usage):
         on_usage("fixture", {"input_tokens": 90, "output_tokens": 10, "cached_input_tokens": 30})
         return {"complexity": "focused", "hypothesis": "Inspect storage."}
+
+    def test_chat_switch(self):
+        for client in ("codex", "claude"):
+            with self.subTest(client=client):
+                thread = thread_key(client, "session")
+                event = {"session_id": "session", "turn_id": "one"}
+
+                def submit(prompt):
+                    return prompt_hook(self.store, {}, client, {
+                        **event, "hook_event_name": "UserPromptSubmit", "prompt": prompt,
+                    })
+
+                def check(tool):
+                    return pre_tool_hook(self.store, client, {
+                        **event, "hook_event_name": "PreToolUse", "tool_name": tool,
+                    })
+
+                edit = "apply_patch" if client == "codex" else "Edit"
+                submit("Add tests for sync")
+                self.assertIn("is on", submit("/deleg8r status")["hookSpecificOutput"]["additionalContext"])
+                self.assertTrue(check(edit))
+                if client == "claude":
+                    self.assertTrue(check("Agent"))
+                with patch("delegate.route_prompt", side_effect=AssertionError("unexpected triage")):
+                    self.assertIn("is off", submit("/deleg8r off")["hookSpecificOutput"]["additionalContext"])
+                    self.assertEqual(submit("Add tests for sync"), {})
+                    self.assertEqual(submit("/deleg8r on and continue"), {})
+                    self.assertIn("is off", submit("/deleg8r-status")["hookSpecificOutput"]["additionalContext"])
+                    reopened = Store(self.path)
+                    self.addCleanup(reopened.db.close)
+                    self.assertFalse(reopened.is_enabled(thread))
+                    self.assertTrue(reopened.is_enabled(thread_key(client, "other")))
+                    self.assertTrue(reopened.is_enabled(thread_key("claude" if client == "codex" else "codex", "session")))
+                    reopened.set_prompt_gate(thread, "one", True, client=client, route="focused")
+                    self.assertEqual(check(edit), {})
+                    self.assertEqual(check("Agent"), {})
+                    submit("/deleg8r-on")
+                    self.assertEqual(check(edit), {})
+                    submit("[$deleg8r-off](/skills/deleg8r-off/SKILL.md)")
+                    self.assertIn("is off", submit("$deleg8r-status")["hookSpecificOutput"]["additionalContext"])
+                    submit("$deleg8r-on")
+                submit("Add tests for sync")
+                self.assertTrue(check(edit))
 
     def test_local_work_orders(self):
         with patch("delegate.ask") as ask:

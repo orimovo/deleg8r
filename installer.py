@@ -374,6 +374,60 @@ def client_names(client):
     return ("claude", "codex") if client == "auto" else (client,)
 
 
+TOGGLE_ACTIONS = {
+    "off": "Turn off automatic Deleg8r delegation for this chat.",
+    "on": "Turn on automatic Deleg8r delegation for this chat.",
+    "status": "Show whether Deleg8r is enabled for this chat.",
+}
+
+
+def toggle_skills(client, launcher):
+    _, settings = claude_paths() if client == "claude" else codex_paths()
+    for action, description in TOGGLE_ACTIONS.items():
+        name = f"deleg8r-{action}"
+        command = shlex.join([str(launcher), "toggle", "--client", client, action])
+        metadata = ""
+        files = {}
+        if client == "claude":
+            metadata = "disable-model-invocation: true\n"
+            command = 'CLAUDE_CODE_SESSION_ID="${CLAUDE_SESSION_ID}" ' + command
+        else:
+            files["agents/openai.yaml"] = "policy:\n  allow_implicit_invocation: false\n"
+        files["SKILL.md"] = (
+            f"---\nname: {name}\ndescription: {description}\n{metadata}---\n\n"
+            "If the Deleg8r hook already confirmed the state for this turn, relay that confirmation. "
+            "Otherwise run only this command in the current chat and report its output. Do not delegate.\n\n"
+            f"```sh\n{command}\n```\n"
+        )
+        yield settings.parent / "skills" / name, files
+
+
+def configure_skills(client, launcher, install):
+    changed = False
+    for folder, files in toggle_skills(client, launcher):
+        if not folder.is_symlink() and not folder.exists():
+            if install:
+                folder.mkdir(parents=True)
+                for name, text in files.items():
+                    atomic_text(folder / name, text)
+                changed = True
+            continue
+        paths = {folder / name: text.encode() for name, text in files.items()}
+        if folder.is_symlink() or any(
+            path.parent.is_symlink() or path.is_symlink() or not path.is_file() or path.read_bytes() != data
+            for path, data in paths.items()
+        ):
+            print(f"  Kept existing skill at {folder}.")
+            continue
+        if not install:
+            for path in paths:
+                path.unlink()
+                if not any(path.parent.iterdir()):
+                    path.parent.rmdir()
+            changed = True
+    return changed
+
+
 def unhook(root, bin_dir, client):
     failures = []
     found = False
@@ -390,6 +444,7 @@ def unhook(root, bin_dir, client):
             settings, _, changed = hook_settings(path, launcher, name, install=False)
             if changed:
                 atomic_text(path, json.dumps(settings, indent=2) + "\n")
+            changed |= configure_skills(name, launcher, install=False)
             if matches_server(existing, launcher, name):
                 command = ["claude", "mcp", "remove", "--scope", "user", SERVER] if name == "claude" else [
                     "codex", "mcp", "remove", SERVER,
@@ -419,6 +474,7 @@ def setup(root, bin_dir, client):
         register = register_claude if name == "claude" else register_codex
         try:
             register(root, launcher)
+            configure_skills(name, launcher, install=True)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(f"{name}: {error}")
         else:
@@ -1506,6 +1562,9 @@ def parse_command():
     export = commands.add_parser("export", help="Export one task and its reviews as JSON")
     export.add_argument("task_id", help="Task ID from the monitor or MCP status")
     export.add_argument("--db", type=Path, help="Use a project-specific delegation database")
+    toggle = commands.add_parser("toggle", help="Control automatic delegation in the active chat")
+    toggle.add_argument("--client", required=True, choices=tuple(SESSION_VARS))
+    toggle.add_argument("state", choices=tuple(TOGGLE_ACTIONS))
     configuration = commands.add_parser("setup", help="Alias for hook")
     configuration.add_argument("--client", choices=("auto", "claude", "codex"), default="auto")
     hook = commands.add_parser("hook", help="Connect Claude Code, Codex, or both")
@@ -1705,6 +1764,17 @@ def main():
         store = Store(database)
         with contextlib.closing(store.db):
             print(json.dumps(store.export_task(args.task_id), indent=2, ensure_ascii=False))
+    elif args.action == "toggle":
+        variable = SESSION_VARS[args.client]
+        session = os.environ.get(variable, "")
+        if not session.strip():
+            parser.error(f"Run this command inside the active {args.client} chat ({variable} is missing)")
+        thread = thread_key(args.client, session)
+        store = Store(root / "state.sqlite3")
+        with contextlib.closing(store.db):
+            if args.state != "status":
+                store.set_enabled(thread, args.state == "on")
+            print(f"Deleg8r is {'on' if store.is_enabled(thread) else 'off'} for this chat.")
     elif args.action == "setup":
         setup(root, bin_dir, args.client)
     elif args.action == "hook" and not args.client:

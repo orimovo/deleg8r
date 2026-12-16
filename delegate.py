@@ -962,9 +962,22 @@ def prompt_hook(store, config, client, event):
     if not isinstance(session, str) or not session:
         return {}
     thread = thread_key(client, session)
+    prompt = prompt.strip()
+    # Codex may serialize a selected skill as a Markdown link.
+    skill = re.fullmatch(r"\[(\$deleg8r-(?:on|off|status))\]\([^\r\n]+/SKILL\.md\)", prompt)
+    command = re.fullmatch(r"(?:/deleg8r[ -]|\$deleg8r-)(on|off|status)", skill[1] if skill else prompt)
+    if command:
+        if command[1] != "status":
+            store.set_enabled(thread, command[1] == "on")
+        state = "on" if store.is_enabled(thread) else "off"
+        return {"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": f"Main-thread memory key {thread}. Reply only: Deleg8r is {state} for this chat.",
+        }}
+    if not store.is_enabled(thread):
+        return {}
     turn = event.get("turn_id") if client == "codex" else None
     turn = turn if isinstance(turn, str) and turn else uuid.uuid4().hex
-    prompt = prompt.strip()
     root = project_root(event.get("cwd"))
     store.bind_project(client, thread, root)
     _, base, project, _ = load_profiles(store, client, thread)
