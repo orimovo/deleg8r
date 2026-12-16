@@ -390,6 +390,48 @@ class InstallTest(unittest.TestCase):
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 pipe.close()
 
+    def test_update_installs_missing_skills_for_hooked_clients_without_database(self):
+        from installer import hook_settings
+
+        self.install("--no-setup")
+        settings = {}
+        for client, path in (("claude", self.claude / "settings.json"), ("codex", self.codex / "hooks.json")):
+            path.parent.mkdir()
+            data, _, _ = hook_settings(path, self.launcher, client, install=True)
+            settings[path] = json.dumps(data)
+            path.write_text(settings[path])
+        self.publish("Add chat controls")
+        for _ in range(2):
+            self.run_command(self.launcher, "update")
+            self.assertFalse((self.state / "state.sqlite3").exists())
+            for path, original in settings.items():
+                self.assertEqual(path.read_text(), original)
+                for action in ("off", "on", "status"):
+                    skill = path.parent / "skills" / f"deleg8r-{action}" / "SKILL.md"
+                    self.assertIn(str(self.launcher), skill.read_text())
+            self.assertTrue((self.codex / "skills/deleg8r-off/agents/openai.yaml").is_file())
+        self.assertFalse((self.claude / ".claude.json").exists())
+        self.assertFalse((self.codex / "config.toml").exists())
+
+    def test_update_preserves_custom_skills_and_skips_other_launchers(self):
+        from installer import hook_settings
+
+        self.install("--no-setup")
+        custom = self.codex / "skills/deleg8r-on/SKILL.md"
+        custom.parent.mkdir(parents=True)
+        custom.write_text("My skill")
+        self.claude.mkdir()
+        for client, path, launcher in (
+            ("claude", self.claude / "settings.json", self.launcher.with_name("other")),
+            ("codex", self.codex / "hooks.json", self.launcher),
+        ):
+            data, _, _ = hook_settings(path, launcher, client, install=True)
+            path.write_text(json.dumps(data))
+        self.run_command(self.launcher, "update")
+        self.assertEqual(custom.read_text(), "My skill")
+        self.assertTrue((self.codex / "skills/deleg8r-off/SKILL.md").is_file())
+        self.assertFalse((self.claude / "skills").exists())
+
     def test_update_migrates_client_defaults_without_touching_projects(self):
         self.install("--no-setup")
         store = Store(self.state / "state.sqlite3")

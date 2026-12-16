@@ -34,7 +34,7 @@ Install files and SQLite state are stored in `${XDG_DATA_HOME:-$HOME/.local/shar
 
 ### Turn Deleg8r off or on in one chat
 
-After `deleg8r update`, run `deleg8r hook` once to install the new skills, then restart the client. A fresh install includes them automatically.
+Fresh installs include these skills. `deleg8r update` automatically adds missing skills to clients already hooked to this launcher and preserves custom skills. Restart the client to pick them up.
 
 | Action | Claude Code | Codex |
 | --- | --- | --- |

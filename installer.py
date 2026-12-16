@@ -428,6 +428,17 @@ def configure_skills(client, launcher, install):
     return changed
 
 
+def upgrade_skills(launcher):
+    for client in client_names("auto"):
+        _, path = claude_paths() if client == "claude" else codex_paths()
+        try:
+            _, events, _ = hook_settings(path, launcher, client)
+            if "UserPromptSubmit" in events and configure_skills(client, launcher, install=True):
+                print(f"  Installed missing {client} chat controls.")
+        except (OSError, ValueError) as exc:
+            print(f"  ! Could not update {client} chat controls: {exc}", file=sys.stderr)
+
+
 def unhook(root, bin_dir, client):
     failures = []
     found = False
@@ -1659,6 +1670,8 @@ def main():
                 print("  Open a new terminal to use deleg8r from PATH.")
             else:
                 print(f"  Run {shlex.quote(str(launcher))} update --add-path to configure your shell.")
+        if args.update:
+            upgrade_skills(launcher)
         if args.update and (root / "state.sqlite3").is_file():
             store = Store(root / "state.sqlite3")
             with contextlib.closing(store.db):
